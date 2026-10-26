@@ -356,6 +356,105 @@
         </details>
 
         <details class="fold">
+            <summary>Water</summary>
+            <div class="fold-body">
+                <div class="ctrl">
+                    <label for="hydro-area">Area</label>
+                    <select id="hydro-area">
+                        <option value="auto" selected>Print area, else tile, else map view</option>
+                        <option value="tile">Selected tile</option>
+                        <option value="print">Print area</option>
+                        <option value="view">Map view</option>
+                    </select>
+                </div>
+                <div class="ctrl">
+                    <label for="hydro-res">Resolution</label>
+                    <select id="hydro-res">
+                        <option value="auto" selected>Auto (0.5 m small areas, 1 m up to ~2 km², else 2 m)</option>
+                        <option value="0.5">0.5 m (swissALTI3D native)</option>
+                        <option value="1">1 m</option>
+                        <option value="2">2 m</option>
+                    </select>
+                </div>
+                <div class="ctrl">
+                    <label><input id="hydro-buildings" type="checkbox" checked> Buildings as obstacles (swissBUILDINGS3D)</label>
+                    <button id="hydro-run" type="button">Analyse surface runoff</button>
+                </div>
+                <div class="ctrl">
+                    <label for="hydro-overlay">Map</label>
+                    <select id="hydro-overlay">
+                        <option value="acc" selected>Flow accumulation</option>
+                        <option value="depth">Ponding depth (Senken)</option>
+                        <option value="twi">Wetness index</option>
+                        <option value="slope">Slope</option>
+                        <option value="bafu">BAFU Gefährdungskarte Oberflächenabfluss (official)</option>
+                        <option value="none">No map, lines only</option>
+                    </select>
+                    <div id="hydro-legend" class="section-info"></div>
+                </div>
+                <div class="ctrl">
+                    <label for="hydro-threshold">Flow lines from an upstream area of</label>
+                    <select id="hydro-threshold">
+                        <option value="100">100 m²</option>
+                        <option value="250">250 m²</option>
+                        <option value="500">500 m²</option>
+                        <option value="1000" selected>1'000 m²</option>
+                        <option value="2500">2'500 m²</option>
+                        <option value="10000">1 ha</option>
+                        <option value="50000">5 ha</option>
+                    </select>
+                    <label><input id="hydro-smooth" type="checkbox" checked> Smooth lines</label>
+                </div>
+                <div class="ctrl two">
+                    <div>
+                        <label for="hydro-sink-depth">Ponding deeper than</label>
+                        <select id="hydro-sink-depth">
+                            <option value="0.05">5 cm</option>
+                            <option value="0.1" selected>10 cm</option>
+                            <option value="0.25">25 cm</option>
+                            <option value="0.5">50 cm</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="hydro-sink-volume">and larger than</label>
+                        <select id="hydro-sink-volume">
+                            <option value="0.5">0.5 m³</option>
+                            <option value="1" selected>1 m³</option>
+                            <option value="5">5 m³</option>
+                            <option value="25">25 m³</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="ctrl two">
+                    <button id="hydro-path" type="button" disabled>Drop of water…</button>
+                    <button id="hydro-catchment" type="button" disabled>Catchment…</button>
+                </div>
+                <div class="ctrl">
+                    <button id="hydro-clear-picks" type="button" disabled>Clear paths and catchments</button>
+                </div>
+                <div class="ctrl">
+                    <label><input id="hydro-show-map" type="checkbox" checked> Show on map</label>
+                    <label><input id="hydro-show-3d" type="checkbox" checked> Show in 3D (on the terrain)</label>
+                </div>
+                <div class="ctrl">
+                    <label><input id="hydro-dxf-3d" type="checkbox" checked> DXF on the terrain (3D polylines)</label>
+                    <label><input id="hydro-dxf-local" type="checkbox"> DXF with local origin (for Rhino)</label>
+                </div>
+                <div class="ctrl">
+                    <button id="hydro-dxf" type="button" disabled>DXF</button>
+                    <button id="hydro-geojson" type="button" disabled>GeoJSON</button>
+                    <button id="hydro-png" type="button" disabled>Map PNG + PGW</button>
+                    <button id="hydro-asc" type="button" disabled>Map ASCII grid</button>
+                </div>
+                <div id="hydro-info" class="section-info">
+                    Surface runoff from swissALTI3D: flow lines, drop paths, catchments and ponding areas, in LV95.
+                    Indicative only – no rain intensity, infiltration, sewers, culverts or kerbs. The official
+                    BAFU map (rare events, &gt; 100 years) can be shown for comparison.
+                </div>
+            </div>
+        </details>
+
+        <details class="fold">
             <summary>Surfaces</summary>
             <div class="fold-body">
                 <div class="ctrl">
@@ -738,6 +837,7 @@
 <script src="./atmosphere.js"></script>
 <script src="./trees.js"></script>
 <script src="./parcels.js"></script>
+<script src="./hydro.js"></script>
 <script src="./buildings3d.js"></script>
 <script src="./surfaces.js"></script>
 <script src="./figures.js"></script>

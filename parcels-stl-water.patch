@@ -1,0 +1,3156 @@
+diff --git a/hydro.js b/hydro.js
+new file mode 100644
+index 0000000..12ee5d5
+--- /dev/null
++++ b/hydro.js
+@@ -0,0 +1,1173 @@
++/*
++ * Swiss LiDAR Viewer - surface water (Oberflächenabfluss)
++ *
++ * Own analysis from swissALTI3D (0.5 m terrain, optionally with
++ * swissBUILDINGS3D as obstacles):
++ *
++ *   depressions   Priority-Flood + epsilon (Barnes et al. 2014): every cell
++ *                 drains; the filled depth is the ponding depth (Senken)
++ *   directions    D8, steepest descent on the filled surface
++ *   accumulation  D8 for flow lines, MFD (Freeman, p = 1.1) for the maps
++ *   flow lines    cells with upstream area >= threshold, segmented at
++ *                 confluences, Strahler order
++ *   drop path     from any point downhill to where the water leaves
++ *   catchment     every cell draining to a point (snapped to the flow line)
++ *   maps          flow accumulation, ponding depth, wetness index, slope
++ *
++ * Official: BAFU Gefährdungskarte Oberflächenabfluss (WMS), on the map and
++ * draped on the terrain.
++ *
++ * Shown on the map and in 3D (on the terrain); exported in LV95 as DXF (2D
++ * or 3D on the terrain), GeoJSON, georeferenced PNG + PGW, and ESRI ASCII
++ * grid of the map values.
++ *
++ * Indicative only: no rain, infiltration, sewers, culverts or kerbs.
++ */
++
++(function () {
++    "use strict";
++
++    /* ============================================================
++       CORE (pure; runs in a Web Worker and on the main thread)
++       ============================================================ */
++
++    function hydroCore() {
++        const EPS = 1e-5;                               // m: Priority-Flood epsilon (filled in Float64)
++        const DI = [1, 1, 0, -1, -1, -1, 0, 1];
++        const DJ = [0, 1, 1, 1, 0, -1, -1, -1];
++        const DIST = [1, Math.SQRT2, 1, Math.SQRT2, 1, Math.SQRT2, 1, Math.SQRT2];
++
++        /* binary min-heap on (key, value) in typed arrays */
++        function Heap(capacity) {
++            const keys = new Float64Array(capacity), vals = new Int32Array(capacity);
++            let n = 0;
++            return {
++                get size() { return n; },
++                push(k, v) {
++                    let i = n++;
++                    while (i > 0) {
++                        const p = (i - 1) >> 1;
++                        if (keys[p] <= k) break;
++                        keys[i] = keys[p]; vals[i] = vals[p]; i = p;
++                    }
++                    keys[i] = k; vals[i] = v;
++                },
++                pop() {
++                    const top = vals[0], k = keys[--n], v = vals[n];
++                    let i = 0;
++                    for (;;) {
++                        let c = 2 * i + 1;
++                        if (c >= n) break;
++                        if (c + 1 < n && keys[c + 1] < keys[c]) c++;
++                        if (keys[c] >= k) break;
++                        keys[i] = keys[c]; vals[i] = vals[c]; i = c;
++                    }
++                    keys[i] = k; vals[i] = v;
++                    return top;
++                }
++            };
++        }
++
++        /*
++         * z: Float32Array heights (NaN = no data), row-major, j = north index
++         * (row 0 = south). Returns typed arrays for everything downstream.
++         */
++        function analyse(z, nx, ny, cell) {
++            const N = nx * ny;
++            const filled = new Float64Array(N);
++            const closed = new Uint8Array(N);
++            const order = new Int32Array(N);
++            const heap = Heap(N);
++            let count = 0;
++
++            const valid = k => z[k] === z[k];
++
++            // seeds: border cells and cells next to no-data
++            for (let j = 0; j < ny; j++) {
++                for (let i = 0; i < nx; i++) {
++                    const k = j * nx + i;
++                    if (!valid(k)) { closed[k] = 1; continue; }
++                    let edge = i === 0 || j === 0 || i === nx - 1 || j === ny - 1;
++                    if (!edge) {
++                        for (let d = 0; d < 8 && !edge; d++) if (!valid((j + DJ[d]) * nx + i + DI[d])) edge = true;
++                    }
++                    if (edge) { closed[k] = 1; filled[k] = z[k]; heap.push(z[k], k); }
++                }
++            }
++
++            while (heap.size) {
++                const c = heap.pop();
++                order[count++] = c;
++                const ci = c % nx, cj = (c / nx) | 0, fc = filled[c];
++                for (let d = 0; d < 8; d++) {
++                    const i = ci + DI[d], j = cj + DJ[d];
++                    if (i < 0 || j < 0 || i >= nx || j >= ny) continue;
++                    const n = j * nx + i;
++                    if (closed[n]) continue;
++                    closed[n] = 1;
++                    filled[n] = z[n] > fc ? z[n] : fc + EPS;
++                    heap.push(filled[n], n);
++                }
++            }
++
++            // D8 on the filled surface
++            const dir = new Int32Array(N).fill(-1);
++            for (let c = 0; c < N; c++) {
++                if (!valid(c)) continue;
++                const ci = c % nx, cj = (c / nx) | 0;
++                let best = 0, to = -1;
++                for (let d = 0; d < 8; d++) {
++                    const i = ci + DI[d], j = cj + DJ[d];
++                    if (i < 0 || j < 0 || i >= nx || j >= ny) continue;
++                    const n = j * nx + i;
++                    if (!valid(n)) continue;
++                    const s = (filled[c] - filled[n]) / DIST[d];
++                    if (s > best) { best = s; to = n; }
++                }
++                dir[c] = to;
++            }
++
++            // accumulation, upstream first (reverse pop order)
++            const a0 = cell * cell;
++            const acc = new Float32Array(N), accM = new Float32Array(N);
++            for (let k = 0; k < count; k++) { acc[order[k]] = a0; accM[order[k]] = a0; }
++            const w = new Float64Array(8);
++            for (let k = count - 1; k >= 0; k--) {
++                const c = order[k];
++                if (dir[c] >= 0) acc[dir[c]] += acc[c];
++
++                // MFD (Freeman 1991, p = 1.1)
++                const ci = c % nx, cj = (c / nx) | 0;
++                let sum = 0;
++                for (let d = 0; d < 8; d++) {
++                    w[d] = 0;
++                    const i = ci + DI[d], j = cj + DJ[d];
++                    if (i < 0 || j < 0 || i >= nx || j >= ny) continue;
++                    const n = j * nx + i;
++                    if (!valid(n)) continue;
++                    const s = (filled[c] - filled[n]) / (DIST[d] * cell);
++                    if (s > 0) { w[d] = Math.pow(s, 1.1) * (d & 1 ? 0.354 : 0.5); sum += w[d]; }
++                }
++                if (sum > 0) {
++                    for (let d = 0; d < 8; d++) if (w[d] > 0) accM[(cj + DJ[d]) * nx + ci + DI[d]] += accM[c] * w[d] / sum;
++                }
++            }
++
++            // slope (Horn) on the terrain, ponding depth, wetness index
++            const slope = new Float32Array(N), depth = new Float32Array(N), twi = new Float32Array(N);
++            const at = (i, j, fallback) => {
++                if (i < 0) i = 0; if (j < 0) j = 0; if (i >= nx) i = nx - 1; if (j >= ny) j = ny - 1;
++                const v = z[j * nx + i];
++                return v === v ? v : fallback;
++            };
++            for (let j = 0; j < ny; j++) {
++                for (let i = 0; i < nx; i++) {
++                    const c = j * nx + i, h = z[c];
++                    if (!(h === h)) { slope[c] = NaN; depth[c] = NaN; twi[c] = NaN; continue; }
++                    const dzdx = ((at(i + 1, j + 1, h) + 2 * at(i + 1, j, h) + at(i + 1, j - 1, h)) -
++                                  (at(i - 1, j + 1, h) + 2 * at(i - 1, j, h) + at(i - 1, j - 1, h))) / (8 * cell);
++                    const dzdy = ((at(i - 1, j + 1, h) + 2 * at(i, j + 1, h) + at(i + 1, j + 1, h)) -
++                                  (at(i - 1, j - 1, h) + 2 * at(i, j - 1, h) + at(i + 1, j - 1, h))) / (8 * cell);
++                    const tan = Math.hypot(dzdx, dzdy);
++                    slope[c] = Math.atan(tan) * 180 / Math.PI;
++                    const dd = filled[c] - h;
++                    depth[c] = dd > 0.005 ? dd : 0;
++                    twi[c] = Math.log(accM[c] / cell / Math.max(tan, 0.001));
++                }
++            }
++
++            return {
++                nx, ny, cell, count,
++                filled: Float32Array.from(filled), dir, acc, accM, slope, depth, twi,
++                order: order.subarray(0, count)
++            };
++        }
++
++        /* Flow lines: D8 cells with upstream area >= threshold, cut at confluences. */
++        function streams(r, threshold) {
++            const { nx, dir, acc, order } = r;
++            const N = dir.length;
++            const isS = new Uint8Array(N), inflow = new Uint8Array(N);
++            for (let c = 0; c < N; c++) if (acc[c] >= threshold) isS[c] = 1;
++            for (let c = 0; c < N; c++) if (isS[c] && dir[c] >= 0 && isS[dir[c]]) inflow[dir[c]]++;
++
++            // Strahler, upstream first
++            const ord = new Uint8Array(N), maxIn = new Uint8Array(N), nMax = new Uint8Array(N);
++            for (let k = order.length - 1; k >= 0; k--) {
++                const c = order[k];
++                if (!isS[c]) continue;
++                ord[c] = maxIn[c] === 0 ? 1 : (nMax[c] >= 2 ? maxIn[c] + 1 : maxIn[c]);
++                const d = dir[c];
++                if (d >= 0 && isS[d]) {
++                    if (ord[c] > maxIn[d]) { maxIn[d] = ord[c]; nMax[d] = 1; } else if (ord[c] === maxIn[d]) nMax[d]++;
++                }
++            }
++
++            const out = [];
++            for (let s = 0; s < N; s++) {
++                if (!isS[s] || inflow[s] === 1) continue;           // starts: heads and confluences
++                const cells = [s];
++                let c = dir[s];
++                while (c >= 0 && isS[c]) {
++                    cells.push(c);
++                    if (inflow[c] !== 1) break;                      // next confluence: segment ends here
++                    c = dir[c];
++                }
++                if (cells.length > 1) out.push({ cells, order: ord[s], area: acc[cells[cells.length - 1]] });
++            }
++            return out;
++        }
++
++        function tracePath(r, start) {
++            const cells = [start];
++            const seen = new Set([start]);
++            let c = r.dir[start];
++            while (c >= 0 && !seen.has(c) && cells.length < 1e6) { cells.push(c); seen.add(c); c = r.dir[c]; }
++            return cells;
++        }
++
++        /* Upstream cells of outlet (pop order: downstream cells come first). */
++        function catchment(r, outlet) {
++            const mask = new Uint8Array(r.dir.length);
++            mask[outlet] = 1;
++            let n = 1;
++            for (let k = 0; k < r.order.length; k++) {
++                const c = r.order[k], d = r.dir[c];
++                if (d >= 0 && mask[d] && !mask[c]) { mask[c] = 1; n++; }
++            }
++            return { mask, cells: n };
++        }
++
++        /* Ponding areas: connected cells deeper than minDepth. */
++        function sinks(r, minDepth, minVolume) {
++            const { nx, ny, cell, depth } = r;
++            const N = nx * ny, label = new Int32Array(N).fill(-1), out = [];
++            const stack = new Int32Array(N);
++            for (let s = 0; s < N; s++) {
++                if (label[s] >= 0 || !(depth[s] >= minDepth)) continue;
++                const id = out.length;
++                let top = 0, n = 0, vol = 0, max = 0;
++                stack[top++] = s; label[s] = id;
++                while (top) {
++                    const c = stack[--top];
++                    n++; vol += depth[c]; if (depth[c] > max) max = depth[c];
++                    const ci = c % nx, cj = (c / nx) | 0;
++                    for (let d = 0; d < 8; d += 2) {                  // 4-neighbours
++                        const i = ci + DI[d], j = cj + DJ[d];
++                        if (i < 0 || j < 0 || i >= nx || j >= ny) continue;
++                        const k = j * nx + i;
++                        if (label[k] < 0 && depth[k] >= minDepth) { label[k] = id; stack[top++] = k; }
++                    }
++                }
++                out.push({ id, cells: n, area: n * cell * cell, volume: vol * cell * cell, maxDepth: max });
++            }
++            const keep = out.filter(s => s.volume >= minVolume);
++            return { label, list: keep };
++        }
++
++        /*
++         * Outline of a mask as closed rings in corner coordinates (ci, cj),
++         * inside on the left (counter-clockwise outer rings).
++         */
++        function rings(mask, nx, ny, test = v => v) {
++            const W = nx + 1;
++            const next = new Map();
++            const add = (a, b) => { const l = next.get(a); if (l) l.push(b); else next.set(a, [b]); };
++            const inside = (i, j) => i >= 0 && j >= 0 && i < nx && j < ny && test(mask[j * nx + i]);
++            for (let j = 0; j < ny; j++) {
++                for (let i = 0; i < nx; i++) {
++                    if (!inside(i, j)) continue;
++                    if (!inside(i, j - 1)) add(j * W + i, j * W + i + 1);                     // south side, eastward
++                    if (!inside(i + 1, j)) add(j * W + i + 1, (j + 1) * W + i + 1);           // east side, northward
++                    if (!inside(i, j + 1)) add((j + 1) * W + i + 1, (j + 1) * W + i);         // north side, westward
++                    if (!inside(i - 1, j)) add((j + 1) * W + i, j * W + i);                   // west side, southward
++                }
++            }
++            const out = [];
++            for (const [start] of next) {
++                while (next.get(start)?.length) {
++                    const ring = [];
++                    let a = start;
++                    for (let guard = 0; guard < 4 * nx * ny + 8; guard++) {
++                        const l = next.get(a);
++                        if (!l || !l.length) break;
++                        const b = l.pop();
++                        if (!l.length) next.delete(a);
++                        ring.push([a % W, (a / W) | 0]);
++                        a = b;
++                        if (a === start) break;
++                    }
++                    if (ring.length >= 3) out.push(ring);
++                }
++            }
++            return out;
++        }
++
++        return { analyse, streams, tracePath, catchment, sinks, rings };
++    }
++
++    const CORE = hydroCore();
++
++    /* Analysis in a Web Worker (falls back to the main thread). */
++    function analyseAsync(z, nx, ny, cell) {
++        return new Promise(resolve => {
++            let worker = null;
++            try {
++                const src = `const core = (${hydroCore.toString()})();
++                    onmessage = e => {
++                        const { z, nx, ny, cell } = e.data;
++                        const r = core.analyse(z, nx, ny, cell);
++                        postMessage(r, [r.filled.buffer, r.dir.buffer, r.acc.buffer, r.accM.buffer,
++                            r.slope.buffer, r.depth.buffer, r.twi.buffer]);
++                    };`;
++                const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
++                worker = new Worker(url);
++                URL.revokeObjectURL(url);
++            } catch (error) {
++                worker = null;
++            }
++            if (!worker) { resolve(CORE.analyse(z, nx, ny, cell)); return; }
++            worker.onmessage = e => { worker.terminate(); resolve(e.data); };
++            worker.onerror = e => {
++                console.warn("[hydro] worker failed, main thread:", e.message);
++                worker.terminate();
++                resolve(CORE.analyse(z, nx, ny, cell));
++            };
++            worker.postMessage({ z, nx, ny, cell });
++        });
++    }
++
++    /* ============================================================
++       GEOMETRY HELPERS
++       ============================================================ */
++
++    function chaikin(pts, iterations = 2) {
++        let p = pts;
++        for (let it = 0; it < iterations && p.length > 2; it++) {
++            const q = [p[0]];
++            for (let k = 0; k + 1 < p.length; k++) {
++                const a = p[k], b = p[k + 1];
++                q.push([0.75 * a[0] + 0.25 * b[0], 0.75 * a[1] + 0.25 * b[1]],
++                       [0.25 * a[0] + 0.75 * b[0], 0.25 * a[1] + 0.75 * b[1]]);
++            }
++            q.push(p[p.length - 1]);
++            p = q;
++        }
++        return p;
++    }
++
++    /* Douglas-Peucker for open (closed = false) or closed rings. */
++    function simplify(pts, tol, closed = false) {
++        if (pts.length < 4) return pts;
++        const work = closed ? [...pts, pts[0]] : pts;
++        const keep = new Uint8Array(work.length);
++        keep[0] = keep[work.length - 1] = 1;
++        const stack = [[0, work.length - 1]];
++        while (stack.length) {
++            const [a, b] = stack.pop();
++            const [ax, ay] = work[a], [bx, by] = work[b];
++            const L = Math.hypot(bx - ax, by - ay) || 1e-12;
++            let best = -1, dmax = tol;
++            for (let k = a + 1; k < b; k++) {
++                const d = Math.abs((bx - ax) * (ay - work[k][1]) - (ax - work[k][0]) * (by - ay)) / L;
++                if (d > dmax) { dmax = d; best = k; }
++            }
++            if (best > 0) { keep[best] = 1; stack.push([a, best], [best, b]); }
++        }
++        const out = work.filter((_, k) => keep[k]);
++        if (closed) out.pop();
++        return out.length >= (closed ? 3 : 2) ? out : pts;
++    }
++
++    function ringArea(r) {
++        let s = 0;
++        for (let i = 0, j = r.length - 1; i < r.length; j = i++) s += (r[j][0] - r[i][0]) * (r[j][1] + r[i][1]);
++        return s / 2;
++    }
++
++    function lineLength(p) {
++        let s = 0;
++        for (let k = 1; k < p.length; k++) s += Math.hypot(p[k][0] - p[k - 1][0], p[k][1] - p[k - 1][1]);
++        return s;
++    }
++
++    /* ============================================================
++       STATE AND SETTINGS
++       ============================================================ */
++
++    const BAFU_LAYER = "ch.bafu.gefaehrdungskarte-oberflaechenabfluss";
++    const WMS_URL = "https://wms.geo.admin.ch/";
++    const MAX_CELLS = 4.5e6;
++
++    const state = {
++        grid: null,          // { E0, N0, cell, nx, ny, z (analysis), terrain (bare), building (Uint8) }
++        res: null,
++        lines: [],           // { kind: flow|path, pts, order, area, length }
++        polys: [],           // { kind: catchment|sink, rings, area, volume, maxDepth }
++        sinkInfo: null,
++        mapLayer: null, overlayLayer: null, bafuLayer: null,
++        group3d: null,
++        bafuImage: null,
++        busy: false,
++        pick: null
++    };
++
++    const el = id => document.getElementById(id);
++    const info = text => { if (el("hydro-info")) el("hydro-info").textContent = text; };
++    const status = text => { if (typeof setStatus === "function") setStatus(text); };
++
++    function opt(id, fallback) {
++        const v = el(id)?.value;
++        return v === undefined || v === "" ? fallback : v;
++    }
++
++    function threshold() { return Number(opt("hydro-threshold", 1000)); }
++
++    /* ============================================================
++       ANALYSIS AREA AND TERRAIN
++       ============================================================ */
++
++    function chosenArea() {
++        const which = opt("hydro-area", "auto");
++        const printArea = window.swissPrint?.area;
++        const hasPrint = printArea && printArea.cE === printArea.cE;
++        if ((which === "print" || which === "auto") && hasPrint) {
++            return { minE: printArea.cE - printArea.w / 2, maxE: printArea.cE + printArea.w / 2, minN: printArea.cN - printArea.h / 2, maxN: printArea.cN + printArea.h / 2, label: "print area" };
++        }
++        if ((which === "tile" || which === "auto") && currentTile && typeof swissTileExtentLV95 === "function") {
++            return { ...swissTileExtentLV95(0), label: "tile" };
++        }
++        if (!map) throw new Error("No area: select a tile, set a print area or open the map.");
++        const bb = map.getBounds();
++        const c = [bb.getSouthWest(), bb.getNorthWest(), bb.getNorthEast(), bb.getSouthEast()]
++            .map(p => proj4("EPSG:4326", "EPSG:2056", [p.lng, p.lat]));
++        return {
++            minE: Math.min(...c.map(p => p[0])), maxE: Math.max(...c.map(p => p[0])),
++            minN: Math.min(...c.map(p => p[1])), maxN: Math.max(...c.map(p => p[1])), label: "map view"
++        };
++    }
++
++    function chooseCell(w, h) {
++        const v = opt("hydro-res", "auto");
++        if (v !== "auto") return Number(v);
++        for (const cell of [0.5, 1, 2]) if ((w / cell) * (h / cell) <= MAX_CELLS && (cell >= 1 || w * h <= 0.4e6)) return cell;
++        return 2;
++    }
++
++    async function buildGrid() {
++        const b = chosenArea();
++        const w = b.maxE - b.minE, h = b.maxN - b.minN;
++        if (w * h > 4.2e6) throw new Error(`Area too large (${(w * h / 1e6).toFixed(1)} km²): at most about 2 × 2 km.`);
++        const cell = chooseCell(w, h);
++        const nx = Math.floor(w / cell), ny = Math.floor(h / cell);
++        if (nx * ny > MAX_CELLS) throw new Error(`${cell} m is too fine for this area – choose a coarser resolution.`);
++
++        status("Loading swissALTI3D…");
++        const terrain = await swissLoadAltiArea(b, cell < 2 ? 0.5 : 2, text => status(text));
++        if (terrain.missing === terrain.tiles) throw new Error("No swissALTI3D terrain for this area.");
++
++        const E0 = b.minE + cell / 2, N0 = b.minN + cell / 2;
++        const bare = new Float32Array(nx * ny);
++        for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) bare[j * nx + i] = terrain.at(E0 + i * cell, N0 + j * cell);
++
++        const z = Float32Array.from(bare);
++        const building = new Uint8Array(nx * ny);
++        let buildingNote = "";
++
++        if (el("hydro-buildings")?.checked && window.swissBuildings3D?.loadBuildings) {
++            try {
++                const B = await window.swissBuildings3D.loadBuildings({ area: b, terrainAt: (e, n) => terrain.at(e, n), onProgress: t => status(t) });
++                const grid = { minE: b.minE, minN: b.minN, cell, nx, ny };
++                window.swissSurfaces.rasteriseTriangles(B.triangles, grid);
++                const shift = window.swissSurfaces?.current()?.check?.shift || 0;
++                let n = 0;
++                for (let k = 0; k < z.length; k++) {
++                    const r = grid.z[k] + shift;
++                    if (r === r && r > z[k] + 0.5) { z[k] = r; building[k] = 1; n++; }
++                }
++                buildingNote = `, ${(n * cell * cell).toLocaleString("de-CH")} m² of buildings as obstacles`;
++            } catch (error) {
++                console.warn("[hydro] buildings:", error);
++                buildingNote = " (buildings could not be loaded)";
++            }
++        }
++
++        return { E0, N0, cell, nx, ny, z, terrain: bare, building, area: b, buildingNote };
++    }
++
++    async function analyse() {
++        if (state.busy) return;
++        state.busy = true;
++        updateButtons();
++        try {
++            const g = await buildGrid();
++            status(`Analysing ${g.nx} × ${g.ny} cells…`);
++            info(`Analysing ${(g.nx * g.ny / 1e6).toFixed(1)} M cells at ${g.cell} m…`);
++            const t0 = performance.now();
++            const res = await analyseAsync(Float32Array.from(g.z), g.nx, g.ny, g.cell);
++            state.grid = g;
++            state.res = res;
++            state.lines = state.lines.filter(l => l.kind !== "flow");
++            state.polys = [];
++            buildStreams();
++            buildSinks();
++            state.bafuImage = null;
++            refresh();
++            const s = ((performance.now() - t0) / 1000).toFixed(1);
++            info(`${g.area.label}: ${Math.round(g.nx * g.cell)} × ${Math.round(g.ny * g.cell)} m at ${g.cell} m${g.buildingNote}. ` +
++                `${state.lines.filter(l => l.kind === "flow").length} flow lines, ${state.sinkInfo.count} ponding areas ` +
++                `(${Math.round(state.sinkInfo.volume).toLocaleString("de-CH")} m³). ${s} s. ` +
++                "Catchments stop at the area edge – include the terrain uphill.");
++            status("Water analysis ready.");
++        } catch (error) {
++            console.error("[hydro]", error);
++            info(error.message);
++            status(`Water analysis failed: ${error.message}`);
++        } finally {
++            state.busy = false;
++            updateButtons();
++        }
++    }
++
++    /* grid index -> LV95 */
++    const cellE = (g, k) => g.E0 + (k % g.nx) * g.cell;
++    const cellN = (g, k) => g.N0 + ((k / g.nx) | 0) * g.cell;
++
++    function cellAt(e, n) {
++        const g = state.grid;
++        const i = Math.round((e - g.E0) / g.cell), j = Math.round((n - g.N0) / g.cell);
++        if (i < 0 || j < 0 || i >= g.nx || j >= g.ny) return -1;
++        return j * g.nx + i;
++    }
++
++    function cellsToLine(cells) {
++        const g = state.grid;
++        const pts = cells.map(k => [cellE(g, k), cellN(g, k)]);
++        return el("hydro-smooth")?.checked !== false ? chaikin(simplify(pts, g.cell * 0.3)) : pts;
++    }
++
++    function cornerRings(rings) {
++        const g = state.grid;
++        const x0 = g.E0 - g.cell / 2, y0 = g.N0 - g.cell / 2;
++        return rings
++            .map(r => simplify(r.map(([i, j]) => [x0 + i * g.cell, y0 + j * g.cell]), g.cell * 0.72, true))
++            .filter(r => Math.abs(ringArea(r)) >= g.cell * g.cell * 0.5);
++    }
++
++    function buildStreams() {
++        const segs = CORE.streams(state.res, threshold());
++        state.lines = state.lines.filter(l => l.kind !== "flow");
++        for (const s of segs) {
++            state.lines.push({ kind: "flow", pts: cellsToLine(s.cells), order: s.order, area: s.area });
++        }
++    }
++
++    function buildSinks() {
++        const minDepth = Number(opt("hydro-sink-depth", 0.1));
++        const s = CORE.sinks(state.res, minDepth, Number(opt("hydro-sink-volume", 1)));
++        state.polys = state.polys.filter(p => p.kind !== "sink");
++        const keep = new Set(s.list.map(x => x.id));
++        const g = state.grid;
++        let volume = 0;
++        for (const sink of s.list) {
++            const rings = cornerRings(CORE.rings(s.label, g.nx, g.ny, v => v === sink.id));
++            if (!rings.length) continue;
++            volume += sink.volume;
++            state.polys.push({ kind: "sink", rings, area: sink.area, volume: sink.volume, maxDepth: sink.maxDepth });
++        }
++        state.sinkInfo = { count: keep.size, volume };
++    }
++
++    function pathFrom(e, n) {
++        const k = cellAt(e, n);
++        if (k < 0) { info("That point is outside the analysed area."); return; }
++        const pts = cellsToLine(CORE.tracePath(state.res, k));
++        const length = lineLength(pts);
++        state.lines.push({ kind: "path", pts, length });
++        refresh();
++        info(`Drop of water: ${Math.round(length)} m downhill until it ${pts.length && isEdge(pts[pts.length - 1]) ? "leaves the area" : "ends in a ponding area"}.`);
++    }
++
++    function isEdge([e, n]) {
++        const g = state.grid;
++        const m = g.cell * 1.5;
++        return e < g.E0 + m || n < g.N0 + m || e > g.E0 + (g.nx - 1) * g.cell - m || n > g.N0 + (g.ny - 1) * g.cell - m;
++    }
++
++    function catchmentAt(e, n) {
++        const k0 = cellAt(e, n);
++        if (k0 < 0) { info("That point is outside the analysed area."); return; }
++        // snap to the strongest flow within 5 m
++        const g = state.grid, r = Math.max(1, Math.round(5 / g.cell));
++        let k = k0, best = state.res.acc[k0];
++        const i0 = k0 % g.nx, j0 = (k0 / g.nx) | 0;
++        for (let dj = -r; dj <= r; dj++) for (let di = -r; di <= r; di++) {
++            const i = i0 + di, j = j0 + dj;
++            if (i < 0 || j < 0 || i >= g.nx || j >= g.ny || di * di + dj * dj > r * r) continue;
++            const c = j * g.nx + i;
++            if (state.res.acc[c] > best) { best = state.res.acc[c]; k = c; }
++        }
++        const { mask, cells } = CORE.catchment(state.res, k);
++        const rings = cornerRings(CORE.rings(mask, g.nx, g.ny));
++        const area = cells * g.cell * g.cell;
++        const touches = rings.some(ring => ring.some(isEdge));
++        state.polys.push({ kind: "catchment", rings, area, outlet: [cellE(g, k), cellN(g, k)] });
++        refresh();
++        info(`Catchment: ${area >= 1e4 ? (area / 1e4).toFixed(2) + " ha" : Math.round(area) + " m²"}` +
++            (touches ? " – reaches the edge of the area, so it is probably larger: analyse a bigger area." : "."));
++    }
++
++    function startPick(kind) {
++        if (!state.res) { info("Run the analysis first."); return; }
++        if (!map) return;
++        if (state.pick) { map.off("click", state.pick); state.pick = null; map.getContainer().style.cursor = ""; }
++        state.pick = event => {
++            map.getContainer().style.cursor = "";
++            state.pick = null;
++            const [e, n] = proj4("EPSG:4326", "EPSG:2056", [event.latlng.lng, event.latlng.lat]);
++            kind === "path" ? pathFrom(e, n) : catchmentAt(e, n);
++        };
++        map.getContainer().style.cursor = "crosshair";
++        map.once("click", state.pick);
++        info(kind === "path" ? "Click where the drop of water starts." : "Click the point the catchment drains to (snaps to the nearest flow line).");
++    }
++
++    /* ============================================================
++       MAP COLOURING
++       ============================================================ */
++
++    const RAMPS = {
++        acc: [[0, [190, 230, 255]], [0.5, [60, 150, 230]], [1, [8, 40, 140]]],
++        depth: [[0, [170, 220, 255]], [0.5, [40, 110, 210]], [1, [10, 25, 110]]],
++        twi: [[0, [190, 150, 90]], [0.5, [150, 200, 120]], [1, [30, 90, 200]]],
++        slope: [[0, [70, 170, 90]], [0.4, [250, 220, 80]], [1, [200, 40, 40]]]
++    };
++
++    function ramp(name, t) {
++        const R = RAMPS[name];
++        t = Math.max(0, Math.min(1, t));
++        for (let k = 1; k < R.length; k++) {
++            if (t <= R[k][0]) {
++                const [t0, c0] = R[k - 1], [t1, c1] = R[k], f = (t - t0) / (t1 - t0);
++                return [0, 1, 2].map(i => Math.round(c0[i] + (c1[i] - c0[i]) * f));
++            }
++        }
++        return R[R.length - 1][1];
++    }
++
++    /*
++     * RGBA per cell for the chosen map, rows top (north) to bottom.
++     * Returns { rgba, legend, value(k) } or null.
++     */
++    function overlayPixels(kind) {
++        const g = state.grid, r = state.res;
++        if (!g || !r || kind === "none" || kind === "bafu") return null;
++        const N = g.nx * g.ny, rgba = new Uint8ClampedArray(N * 4);
++        let value, colour, legend;
++        if (kind === "acc") {
++            const lo = Math.log10(Math.max(50, g.cell * g.cell * 10)), hi = Math.log10(Math.max(...[1e4, maxOf(r.accM)]));
++            value = k => r.accM[k];
++            colour = v => (v < 10 ** lo ? null : [...ramp("acc", (Math.log10(v) - lo) / (hi - lo)), 210]);
++            legend = `Flow accumulation (MFD): upstream area from ${Math.round(10 ** lo)} m² (light) to ${fmtArea(10 ** hi)} (dark).`;
++        } else if (kind === "depth") {
++            value = k => r.depth[k];
++            colour = v => (v < 0.05 ? null : [...ramp("depth", v / 1.0), 220]);
++            legend = "Ponding depth in depressions: 5 cm (light) to ≥ 1 m (dark).";
++        } else if (kind === "twi") {
++            value = k => r.twi[k];
++            colour = v => (v === v ? [...ramp("twi", (v - 2) / 12), 170] : null);
++            legend = "Topographic wetness index ln(a / tan β): dry (brown) to wet (blue).";
++        } else if (kind === "slope") {
++            value = k => r.slope[k];
++            colour = v => (v === v ? [...ramp("slope", v / 45), 160] : null);
++            legend = "Slope: 0° (green) – 18° (yellow) – ≥ 45° (red).";
++        }
++        for (let j = 0; j < g.ny; j++) {
++            for (let i = 0; i < g.nx; i++) {
++                const k = j * g.nx + i, o = ((g.ny - 1 - j) * g.nx + i) * 4;
++                if (g.building[k]) continue;
++                const c = colour(value(k));
++                if (c) { rgba[o] = c[0]; rgba[o + 1] = c[1]; rgba[o + 2] = c[2]; rgba[o + 3] = c[3]; }
++            }
++        }
++        return { rgba, legend, value };
++    }
++
++    function maxOf(a) { let m = -Infinity; for (const v of a) if (v > m) m = v; return m; }
++    function fmtArea(a) { return a >= 1e6 ? `${(a / 1e6).toFixed(1)} km²` : a >= 1e4 ? `${(a / 1e4).toFixed(1)} ha` : `${Math.round(a)} m²`; }
++
++    function gridCanvas(px) {
++        const g = state.grid;
++        const c = document.createElement("canvas");
++        c.width = g.nx; c.height = g.ny;
++        c.getContext("2d").putImageData(new ImageData(px.rgba, g.nx, g.ny), 0, 0);
++        return c;
++    }
++
++    /* LV95 grid canvas -> Web-Mercator image for Leaflet (reprojected). */
++    function mercatorOverlay(src) {
++        const g = state.grid;
++        const x0 = g.E0 - g.cell / 2, y0 = g.N0 - g.cell / 2, W = g.nx * g.cell, H = g.ny * g.cell;
++        const corners = [[x0, y0], [x0 + W, y0], [x0 + W, y0 + H], [x0, y0 + H]].map(p => proj4("EPSG:2056", "EPSG:4326", p));
++        const south = Math.min(...corners.map(c => c[1])), north = Math.max(...corners.map(c => c[1]));
++        const west = Math.min(...corners.map(c => c[0])), east = Math.max(...corners.map(c => c[0]));
++
++        // Web-Mercator image: height / width = mercator y span / longitude span
++        const mercY = la => Math.log(Math.tan(Math.PI / 4 + la * Math.PI / 360));
++        const yN = mercY(north), yS = mercY(south);
++        const outW = Math.min(1600, g.nx);
++        const outH = Math.round(outW * (yN - yS) / ((east - west) * Math.PI / 180));
++        const out = document.createElement("canvas");
++        out.width = outW; out.height = Math.max(1, Math.min(3200, outH));
++        const sctx = src.getContext("2d").getImageData(0, 0, src.width, src.height).data;
++        const dst = out.getContext("2d").createImageData(out.width, out.height);
++
++        // projection on a coarse lattice, bilinear in between
++        const S = 32, lw = Math.ceil(out.width / S) + 1, lh = Math.ceil(out.height / S) + 1;
++        const lat = new Float64Array(lw * lh * 2);
++        for (let b = 0; b < lh; b++) for (let a = 0; a < lw; a++) {
++            const px = Math.min(out.width, a * S), py = Math.min(out.height, b * S);
++            const lon = west + (east - west) * px / out.width;
++            const my = yN - (yN - yS) * py / out.height;
++            const la = (2 * Math.atan(Math.exp(my)) - Math.PI / 2) * 180 / Math.PI;
++            const [e, n] = proj4("EPSG:4326", "EPSG:2056", [lon, la]);
++            lat[(b * lw + a) * 2] = e; lat[(b * lw + a) * 2 + 1] = n;
++        }
++        for (let py = 0; py < out.height; py++) {
++            const b = Math.min(lh - 2, Math.floor(py / S)), fy = (py - b * S) / S;
++            for (let px = 0; px < out.width; px++) {
++                const a = Math.min(lw - 2, Math.floor(px / S)), fx = (px - a * S) / S;
++                const q = (bb, aa, c) => lat[((b + bb) * lw + a + aa) * 2 + c];
++                const e = (q(0, 0, 0) * (1 - fx) + q(0, 1, 0) * fx) * (1 - fy) + (q(1, 0, 0) * (1 - fx) + q(1, 1, 0) * fx) * fy;
++                const n = (q(0, 0, 1) * (1 - fx) + q(0, 1, 1) * fx) * (1 - fy) + (q(1, 0, 1) * (1 - fx) + q(1, 1, 1) * fx) * fy;
++                const i = Math.floor((e - x0) / W * src.width), j = Math.floor((y0 + H - n) / H * src.height);
++                if (i < 0 || j < 0 || i >= src.width || j >= src.height) continue;
++                const s = (j * src.width + i) * 4, d = (py * out.width + px) * 4;
++                dst.data[d] = sctx[s]; dst.data[d + 1] = sctx[s + 1]; dst.data[d + 2] = sctx[s + 2]; dst.data[d + 3] = sctx[s + 3];
++            }
++        }
++        out.getContext("2d").putImageData(dst, 0, 0);
++        return { canvas: out, bounds: [[south, west], [north, east]] };
++    }
++
++    /* BAFU map for the analysis area as an image in LV95 (WMS GetMap). */
++    function bafuImage() {
++        const g = state.grid;
++        if (state.bafuImage) return Promise.resolve(state.bafuImage);
++        const x0 = g.E0 - g.cell / 2, y0 = g.N0 - g.cell / 2;
++        const W = Math.min(2048, g.nx), H = Math.max(1, Math.round(W * g.ny / g.nx));
++        const url = new URL(WMS_URL);
++        Object.entries({
++            SERVICE: "WMS", VERSION: "1.3.0", REQUEST: "GetMap", LAYERS: BAFU_LAYER, STYLES: "",
++            CRS: "EPSG:2056", BBOX: [x0, y0, x0 + g.nx * g.cell, y0 + g.ny * g.cell].join(","),
++            WIDTH: String(W), HEIGHT: String(H), FORMAT: "image/png", TRANSPARENT: "true"
++        }).forEach(([k, v]) => url.searchParams.set(k, v));
++        return new Promise((resolve, reject) => {
++            const img = new Image();
++            img.crossOrigin = "anonymous";
++            img.onload = () => {
++                const c = document.createElement("canvas");
++                c.width = W; c.height = H;
++                c.getContext("2d").drawImage(img, 0, 0);
++                state.bafuImage = c;
++                resolve(c);
++            };
++            img.onerror = () => reject(new Error("The BAFU map could not be loaded (wms.geo.admin.ch)."));
++            img.src = url.toString();
++        });
++    }
++
++    /* ============================================================
++       DISPLAY: map
++       ============================================================ */
++
++    const ORDER_COLOURS = ["#9ecae1", "#6baed6", "#3182bd", "#08519c", "#08306b", "#041f4a"];
++
++    function lv95ToLatLng([e, n]) { const [lon, lat] = proj4("EPSG:2056", "EPSG:4326", [e, n]); return [lat, lon]; }
++
++    function drawMap() {
++        if (!map || typeof L === "undefined") return;
++        if (!state.mapLayer) state.mapLayer = L.layerGroup().addTo(map);
++        state.mapLayer.clearLayers();
++        if (state.overlayLayer) { map.removeLayer(state.overlayLayer); state.overlayLayer = null; }
++
++        // official BAFU map as WMS tiles (independent of the analysis)
++        const kind = opt("hydro-overlay", "acc");
++        const showMap = el("hydro-show-map")?.checked !== false;
++        if (kind === "bafu" && showMap) {
++            if (!state.bafuLayer) {
++                state.bafuLayer = L.tileLayer.wms(WMS_URL, {
++                    layers: BAFU_LAYER, format: "image/png", transparent: true, version: "1.3.0", opacity: 0.75,
++                    attribution: "Gefährdungskarte Oberflächenabfluss © BAFU"
++                });
++            }
++            state.bafuLayer.addTo(map);
++            legend("BAFU Gefährdungskarte Oberflächenabfluss: flow depth classes for rare events (> 100 years).");
++        } else if (state.bafuLayer) {
++            map.removeLayer(state.bafuLayer);
++        }
++
++        if (!state.grid || !showMap) return;
++
++        const px = overlayPixels(kind);
++        if (px) {
++            const o = mercatorOverlay(gridCanvas(px));
++            state.overlayLayer = L.imageOverlay(o.canvas.toDataURL("image/png"), o.bounds, { opacity: 0.85, interactive: false }).addTo(map);
++            legend(px.legend);
++        } else if (kind === "none") {
++            legend("");
++        }
++
++        for (const l of state.lines) {
++            const latlngs = l.pts.map(lv95ToLatLng);
++            if (l.kind === "flow") {
++                L.polyline(latlngs, { color: ORDER_COLOURS[Math.min(l.order - 1, 5)], weight: 1 + l.order * 0.8, opacity: 0.95 })
++                    .bindTooltip(`Flow line, order ${l.order}, upstream ${fmtArea(l.area)}`, { sticky: true })
++                    .addTo(state.mapLayer);
++            } else {
++                L.polyline(latlngs, { color: "#e63946", weight: 3, dashArray: "6 4" })
++                    .bindTooltip(`Drop of water: ${Math.round(l.length)} m`, { sticky: true }).addTo(state.mapLayer);
++            }
++        }
++        for (const p of state.polys) {
++            const latlngs = p.rings.map(r => r.map(lv95ToLatLng));
++            if (p.kind === "catchment") {
++                L.polygon(latlngs, { color: "#7b2cbf", weight: 2, fillOpacity: 0.08 })
++                    .bindTooltip(`Catchment ${fmtArea(p.area)}`, { sticky: true }).addTo(state.mapLayer);
++            } else {
++                L.polygon(latlngs, { color: "#1d3557", weight: 1, fillOpacity: 0.0 })
++                    .bindTooltip(`Ponding area ${fmtArea(p.area)}, ${p.volume.toFixed(1)} m³, max. ${p.maxDepth.toFixed(2)} m`, { sticky: true })
++                    .addTo(state.mapLayer);
++            }
++        }
++    }
++
++    function legend(text) { if (el("hydro-legend")) el("hydro-legend").textContent = text; }
++
++    /* ============================================================
++       DISPLAY: 3D (map draped on the terrain, lines on top)
++       ============================================================ */
++
++    function worldOffset(extent) {
++        try {
++            const box = currentPointCloud?.boundingBox?.clone();
++            if (!box) return [0, 0];
++            if (currentPointCloud.matrixWorld && !currentPointCloud.isLaz) box.applyMatrix4(currentPointCloud.matrixWorld);
++            const dx = box.min.x - extent.minE, dy = box.min.y - extent.minN;
++            if (Math.abs(dx) > 100000 || Math.abs(dy) > 100000) return [dx, dy];
++        } catch (error) { /* keep LV95 */ }
++        return [0, 0];
++    }
++
++    function terrainAt(e, n) {
++        const g = state.grid;
++        const fi = (e - g.E0) / g.cell, fj = (n - g.N0) / g.cell;
++        const i = Math.max(0, Math.min(g.nx - 2, Math.floor(fi))), j = Math.max(0, Math.min(g.ny - 2, Math.floor(fj)));
++        const tx = Math.max(0, Math.min(1, fi - i)), ty = Math.max(0, Math.min(1, fj - j));
++        const T = g.terrain, k = j * g.nx + i;
++        const v = (T[k] * (1 - tx) + T[k + 1] * tx) * (1 - ty) + (T[k + g.nx] * (1 - tx) + T[k + g.nx + 1] * tx) * ty;
++        return v === v ? v : T[k];
++    }
++
++    function clear3d() {
++        if (!state.group3d) return;
++        state.group3d.parent?.remove(state.group3d);
++        state.group3d.traverse(o => { o.geometry?.dispose?.(); o.material?.map?.dispose?.(); o.material?.dispose?.(); });
++        state.group3d = null;
++        window.ATMO?.invalidate?.();
++    }
++
++    async function draw3d() {
++        clear3d();
++        if (!el("hydro-show-3d")?.checked || !state.grid) return;
++        if (typeof viewer === "undefined" || !viewer?.scene?.scene || typeof THREE === "undefined") return;
++
++        const g = state.grid;
++        const extent = currentTile && typeof swissTileExtentLV95 === "function" ? swissTileExtentLV95(0) : g.area;
++        const [dx, dy] = worldOffset(extent);
++        const group = new THREE.Group();
++        group.name = "hydro";
++        const setAttr = (geo, name, attr) => (geo.setAttribute ? geo.setAttribute(name, attr) : geo.addAttribute(name, attr));
++
++        // draped map
++        const kind = opt("hydro-overlay", "acc");
++        let canvas = null;
++        if (kind === "bafu") {
++            try { canvas = await bafuImage(); } catch (error) { info(error.message); }
++        } else {
++            const px = overlayPixels(kind);
++            if (px) canvas = gridCanvas(px);
++        }
++        if (canvas) {
++            const step = Math.max(1, Math.ceil(Math.max(g.nx, g.ny) / 400));
++            const cx = Math.ceil(g.nx / step), cy = Math.ceil(g.ny / step);
++            const W = g.nx * g.cell, H = g.ny * g.cell, x0 = g.E0 - g.cell / 2, y0 = g.N0 - g.cell / 2;
++            const pos = new Float32Array((cx + 1) * (cy + 1) * 3), uv = new Float32Array((cx + 1) * (cy + 1) * 2);
++            for (let b = 0; b <= cy; b++) for (let a = 0; a <= cx; a++) {
++                const e = x0 + Math.min(W, a * step * g.cell), n = y0 + Math.min(H, b * step * g.cell);
++                const v = (b * (cx + 1) + a);
++                pos.set([e + dx, n + dy, terrainAt(e, n) + 0.25], v * 3);
++                uv.set([(e - x0) / W, (n - y0) / H], v * 2);
++            }
++            const index = [];
++            for (let b = 0; b < cy; b++) for (let a = 0; a < cx; a++) {
++                const v = b * (cx + 1) + a;
++                index.push(v, v + 1, v + cx + 2, v, v + cx + 2, v + cx + 1);
++            }
++            const geo = new THREE.BufferGeometry();
++            setAttr(geo, "position", new THREE.BufferAttribute(pos, 3));
++            setAttr(geo, "uv", new THREE.BufferAttribute(uv, 2));
++            geo.setIndex(index);
++            const tex = new THREE.CanvasTexture(canvas);
++            tex.magFilter = THREE.NearestFilter;
++            const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
++                map: tex, transparent: true, depthWrite: false, side: THREE.DoubleSide, opacity: 0.9
++            }));
++            mesh.renderOrder = 5;
++            group.add(mesh);
++        }
++
++        // lines
++        const addLines = (list, colour, lift) => {
++            const p = [];
++            for (const pts of list) {
++                for (let k = 0; k + 1 < pts.length; k++) {
++                    const [a, b] = [pts[k], pts[k + 1]];
++                    p.push(a[0] + dx, a[1] + dy, terrainAt(a[0], a[1]) + lift, b[0] + dx, b[1] + dy, terrainAt(b[0], b[1]) + lift);
++                }
++            }
++            if (!p.length) return;
++            const geo = new THREE.BufferGeometry();
++            setAttr(geo, "position", new THREE.Float32BufferAttribute(p, 3));
++            const lines = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: new THREE.Color(colour) }));
++            lines.renderOrder = 10;
++            group.add(lines);
++        };
++        for (let o = 1; o <= 6; o++) {
++            addLines(state.lines.filter(l => l.kind === "flow" && Math.min(l.order, 6) === o).map(l => l.pts), ORDER_COLOURS[o - 1], 0.35);
++        }
++        addLines(state.lines.filter(l => l.kind === "path").map(l => l.pts), "#e63946", 0.5);
++        addLines(state.polys.filter(p => p.kind === "catchment").flatMap(p => p.rings.map(r => [...r, r[0]])), "#7b2cbf", 0.45);
++        addLines(state.polys.filter(p => p.kind === "sink").flatMap(p => p.rings.map(r => [...r, r[0]])), "#1d3557", 0.4);
++
++        state.group3d = group;
++        viewer.scene.scene.add(group);
++        window.ATMO?.invalidate?.();
++    }
++
++    function refresh() {
++        drawMap();
++        draw3d();
++        updateButtons();
++    }
++
++    /* ============================================================
++       EXPORT
++       ============================================================ */
++
++    function download(name, data, type) {
++        const blob = data instanceof Blob ? data : new Blob([data], { type });
++        const a = document.createElement("a");
++        a.href = URL.createObjectURL(blob);
++        a.download = name;
++        document.body.appendChild(a);
++        a.click();
++        setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
++        window.usageCounter?.hit("downloads");
++    }
++
++    function baseName() {
++        const g = state.grid;
++        return `water_${Math.round(g.area.minE)}_${Math.round(g.area.minN)}`;
++    }
++
++    const DXF_LAYERS = {
++        flow: o => [`WASSER_FLIESSWEG_O${Math.min(o, 6)}`, [151, 141, 5, 5, 176, 178][Math.min(o, 6) - 1]],
++        path: () => ["WASSER_TROPFENPFAD", 1],
++        catchment: () => ["WASSER_EINZUGSGEBIET", 6],
++        sink: () => ["WASSER_SENKE", 170]
++    };
++
++    /*
++     * DXF R12: polylines per layer; 3D: vertices on the bare terrain
++     * (densified to the grid cell). origin [E, N] is subtracted.
++     */
++    function buildDxf(items, { drape, origin = [0, 0] }) {
++        const [oE, oN] = origin;
++        const f = v => v.toFixed(3);
++        const out = [];
++        const g = (c, v) => out.push(String(c), String(v));
++        const layers = new Map();
++        for (const it of items) layers.set(it.layer, it.aci);
++
++        g(0, "SECTION"); g(2, "HEADER"); g(9, "$ACADVER"); g(1, "AC1009"); g(9, "$INSUNITS"); g(70, 6); g(0, "ENDSEC");
++        g(0, "SECTION"); g(2, "TABLES"); g(0, "TABLE"); g(2, "LAYER"); g(70, layers.size);
++        for (const [name, aci] of layers) { g(0, "LAYER"); g(2, name); g(70, 0); g(62, aci); g(6, "CONTINUOUS"); }
++        g(0, "ENDTAB"); g(0, "ENDSEC");
++        g(0, "SECTION"); g(2, "ENTITIES");
++
++        const step = state.grid.cell;
++        for (const it of items) {
++            let pts = it.pts;
++            if (drape) {
++                const dense = [];
++                const n = it.closed ? pts.length : pts.length - 1;
++                for (let k = 0; k < n; k++) {
++                    const a = pts[k], b = pts[(k + 1) % pts.length];
++                    const m = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / step));
++                    for (let s = 0; s < m; s++) dense.push([a[0] + (b[0] - a[0]) * s / m, a[1] + (b[1] - a[1]) * s / m]);
++                }
++                if (!it.closed) dense.push(pts[pts.length - 1]);
++                pts = dense;
++            }
++            g(0, "POLYLINE"); g(8, it.layer); g(66, 1); g(10, 0); g(20, 0); g(30, 0);
++            g(70, (it.closed ? 1 : 0) + (drape ? 8 : 0));
++            for (const [e, n] of pts) {
++                g(0, "VERTEX"); g(8, it.layer);
++                g(10, f(e - oE)); g(20, f(n - oN)); g(30, f(drape ? terrainAt(e, n) : 0));
++                if (drape) g(70, 32);
++            }
++            g(0, "SEQEND"); g(8, it.layer);
++        }
++        g(0, "ENDSEC"); g(0, "EOF");
++        return out.join("\r\n") + "\r\n";
++    }
++
++    function exportItems() {
++        const items = [];
++        for (const l of state.lines) {
++            const [layer, aci] = DXF_LAYERS[l.kind](l.order);
++            items.push({ layer, aci, pts: l.pts, closed: false });
++        }
++        for (const p of state.polys) {
++            const [layer, aci] = DXF_LAYERS[p.kind]();
++            for (const r of p.rings) items.push({ layer, aci, pts: r, closed: true });
++        }
++        return items;
++    }
++
++    function exportDxf() {
++        const drape = el("hydro-dxf-3d")?.checked;
++        const local = el("hydro-dxf-local")?.checked;
++        const g = state.grid;
++        const origin = local ? [Math.floor(g.area.minE / 100) * 100, Math.floor(g.area.minN / 100) * 100] : [0, 0];
++        const name = `${baseName()}_LV95${drape ? "_3D" : ""}${local ? `_origin_${origin[0]}_${origin[1]}` : ""}.dxf`;
++        download(name, buildDxf(exportItems(), { drape, origin }), "application/dxf");
++    }
++
++    function exportGeoJson() {
++        const round = v => Math.round(v * 1000) / 1000;
++        const xy = p => p.map(([e, n]) => [round(e), round(n)]);
++        const features = [];
++        for (const l of state.lines) {
++            features.push({
++                type: "Feature",
++                properties: l.kind === "flow"
++                    ? { kind: "flow_line", strahler: l.order, upstream_m2: Math.round(l.area) }
++                    : { kind: "drop_path", length_m: round(l.length) },
++                geometry: { type: "LineString", coordinates: xy(l.pts) }
++            });
++        }
++        for (const p of state.polys) {
++            const rings = p.rings.map(r => { const c = xy(r); c.push(c[0]); return c; });
++            features.push({
++                type: "Feature",
++                properties: p.kind === "catchment"
++                    ? { kind: "catchment", area_m2: Math.round(p.area), outlet_e: round(p.outlet[0]), outlet_n: round(p.outlet[1]) }
++                    : { kind: "ponding_area", area_m2: Math.round(p.area), volume_m3: round(p.volume), max_depth_m: round(p.maxDepth) },
++                geometry: rings.length === 1 ? { type: "Polygon", coordinates: rings } : { type: "MultiPolygon", coordinates: rings.map(r => [r]) }
++            });
++        }
++        download(`${baseName()}_LV95.geojson`, JSON.stringify({
++            type: "FeatureCollection",
++            name: baseName(),
++            crs: { type: "name", properties: { name: "urn:ogc:def:crs:EPSG::2056" } },
++            features
++        }), "application/geo+json");
++    }
++
++    /* PNG of the current map in LV95 + world file (QGIS, ArcGIS, Rhino, AutoCAD). */
++    async function exportPng() {
++        const g = state.grid, kind = opt("hydro-overlay", "acc");
++        let canvas;
++        if (kind === "bafu") canvas = await bafuImage();
++        else {
++            const px = overlayPixels(kind);
++            if (!px) { info("Choose a map to export."); return; }
++            canvas = gridCanvas(px);
++        }
++        const res = g.nx * g.cell / canvas.width;
++        const x0 = g.E0 - g.cell / 2, yTop = g.N0 - g.cell / 2 + g.ny * g.cell;
++        const pgw = [res, 0, 0, -res, x0 + res / 2, yTop - res / 2].map(v => v.toFixed(6)).join("\r\n") + "\r\n";
++        const name = `${baseName()}_${kind}_LV95`;
++        canvas.toBlob(blob => download(`${name}.png`, blob));
++        download(`${name}.pgw`, pgw, "text/plain");
++    }
++
++    /* ESRI ASCII grid of the current map values. */
++    function exportAsc() {
++        const g = state.grid, r = state.res, kind = opt("hydro-overlay", "acc");
++        const arr = { acc: r.accM, depth: r.depth, twi: r.twi, slope: r.slope }[kind];
++        if (!arr) { info("ASCII grid: choose flow accumulation, ponding depth, wetness index or slope."); return; }
++        const lines = [
++            `ncols ${g.nx}`, `nrows ${g.ny}`,
++            `xllcorner ${(g.E0 - g.cell / 2).toFixed(3)}`, `yllcorner ${(g.N0 - g.cell / 2).toFixed(3)}`,
++            `cellsize ${g.cell}`, "NODATA_value -9999"
++        ];
++        for (let j = g.ny - 1; j >= 0; j--) {
++            const row = new Array(g.nx);
++            for (let i = 0; i < g.nx; i++) {
++                const v = arr[j * g.nx + i];
++                row[i] = v === v ? (Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(3)) : "-9999";
++            }
++            lines.push(row.join(" "));
++        }
++        download(`${baseName()}_${kind}_LV95.asc`, lines.join("\n") + "\n", "text/plain");
++    }
++
++    /* ============================================================
++       UI
++       ============================================================ */
++
++    function updateButtons() {
++        const ready = !!state.res && !state.busy;
++        for (const id of ["hydro-path", "hydro-catchment", "hydro-dxf", "hydro-geojson", "hydro-png", "hydro-asc", "hydro-clear-picks"]) {
++            if (el(id)) el(id).disabled = !ready;
++        }
++        if (el("hydro-run")) el("hydro-run").disabled = state.busy;
++    }
++
++    function clearPicks() {
++        state.lines = state.lines.filter(l => l.kind === "flow");
++        state.polys = state.polys.filter(p => p.kind === "sink");
++        refresh();
++    }
++
++    function init() {
++        el("hydro-run")?.addEventListener("click", analyse);
++        el("hydro-path")?.addEventListener("click", () => startPick("path"));
++        el("hydro-catchment")?.addEventListener("click", () => startPick("catchment"));
++        el("hydro-clear-picks")?.addEventListener("click", clearPicks);
++        el("hydro-threshold")?.addEventListener("change", () => { if (state.res) { buildStreams(); refresh(); } });
++        el("hydro-smooth")?.addEventListener("change", () => { if (state.res) { buildStreams(); refresh(); } });
++        for (const id of ["hydro-sink-depth", "hydro-sink-volume"]) {
++            el(id)?.addEventListener("change", () => { if (state.res) { buildSinks(); refresh(); } });
++        }
++        el("hydro-overlay")?.addEventListener("change", refresh);
++        el("hydro-show-map")?.addEventListener("change", drawMap);
++        el("hydro-show-3d")?.addEventListener("change", draw3d);
++        el("hydro-dxf")?.addEventListener("click", exportDxf);
++        el("hydro-geojson")?.addEventListener("click", exportGeoJson);
++        el("hydro-png")?.addEventListener("click", () => exportPng().catch(err => info(err.message)));
++        el("hydro-asc")?.addEventListener("click", exportAsc);
++        updateButtons();
++    }
++
++    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
++    else init();
++
++    window.swissHydro = {
++        state, analyse,
++        _test: { core: CORE, chaikin, simplify, ringArea, buildDxf, hydroCore }
++    };
++})();
+diff --git a/index.html b/index.html
+index 6b8f66e..237372f 100644
+--- a/index.html
++++ b/index.html
+@@ -111,7 +111,7 @@
+     <!-- Left dock: map, search, tiles -->
+     <aside id="dock-left" class="dock">
+ 
+-        <details class="fold" id="fold-map" open>
++        <details class="fold" id="fold-map">
+             <summary>Map and search</summary>
+             <div class="fold-body">
+                 <div class="search-row">
+@@ -139,7 +139,7 @@
+             </div>
+         </details>
+ 
+-        <details class="fold fold-grow" id="fold-tiles" open>
++        <details class="fold fold-grow" id="fold-tiles">
+             <summary>Tiles <span id="tile-count" class="badge">0</span></summary>
+             <div class="fold-body no-pad">
+                 <div id="tile-list"></div>
+@@ -151,7 +151,7 @@
+     <!-- Right dock: tile, display, appearance, sections, export -->
+     <aside id="dock-right" class="dock">
+ 
+-        <details class="fold" open>
++        <details class="fold">
+             <summary>Selected tile</summary>
+             <div class="fold-body">
+                 <div id="selected-title">No tile selected</div>
+@@ -175,7 +175,7 @@
+             </div>
+         </details>
+ 
+-        <details class="fold" open>
++        <details class="fold">
+             <summary>Colour</summary>
+             <div class="fold-body">
+                 <label for="color-mode" class="control-label">Colour points by</label>
+@@ -268,7 +268,7 @@
+             </div>
+         </details>
+ 
+-        <details class="fold" open>
++        <details class="fold">
+             <summary>Trees</summary>
+             <div class="fold-body">
+                 <div class="ctrl">
+@@ -310,7 +310,151 @@
+             </div>
+         </details>
+ 
+-        <details class="fold" open>
++        <details class="fold">
++            <summary>Parcels <span id="parcels-count" class="badge">0</span></summary>
++            <div class="fold-body">
++                <div class="ctrl">
++                    <div class="search-row">
++                        <input id="parcels-search" type="text" placeholder="Parcel (e.g. Köniz 1234) or address" autocomplete="off">
++                        <button id="parcels-search-button" type="button">Find</button>
++                    </div>
++                    <div id="parcels-results"></div>
++                    <button id="parcels-pick" type="button">Pick a parcel on the map</button>
++                </div>
++                <div class="ctrl two">
++                    <button id="parcels-tile" type="button" disabled>All in this tile</button>
++                    <button id="parcels-view" type="button">All in map view</button>
++                </div>
++                <div class="ctrl">
++                    <label><input id="parcels-proj" type="checkbox"> Include projected parcels (in mutation)</label>
++                    <label><input id="parcels-sdr" type="checkbox"> Include building rights (SDR)</label>
++                    <label><input id="parcels-show-map" type="checkbox" checked> Show on map</label>
++                    <label><input id="parcels-show-3d" type="checkbox" checked> Show in 3D (on swissALTI3D)</label>
++                </div>
++                <div id="parcels-list"></div>
++                <div class="ctrl two">
++                    <button id="parcels-select-all" type="button" disabled>Select all</button>
++                    <button id="parcels-select-none" type="button" disabled>Select none</button>
++                </div>
++                <div class="ctrl">
++                    <label><input id="parcels-dxf-3d" type="checkbox"> DXF draped on terrain (3D polylines)</label>
++                    <label><input id="parcels-dxf-local" type="checkbox"> DXF with local origin (for Rhino)</label>
++                </div>
++                <div class="ctrl">
++                    <button id="parcels-dxf" type="button" disabled>DXF</button>
++                    <button id="parcels-geojson" type="button" disabled>GeoJSON</button>
++                    <button id="parcels-csv" type="button" disabled>CSV (WKT)</button>
++                    <button id="parcels-clear" type="button" disabled>Clear</button>
++                    <div id="parcels-export-scope" class="section-info"></div>
++                </div>
++                <div id="parcels-info" class="section-info">
++                    Parcel boundaries of the cadastral survey (amtliche Vermessung) from geodienste.ch, in LV95.
++                    Open data in most cantons; JU, LU, NE, NW, OW and VD release vector data only with a contract.
++                    Not legally binding.
++                </div>
++            </div>
++        </details>
++
++        <details class="fold">
++            <summary>Water</summary>
++            <div class="fold-body">
++                <div class="ctrl">
++                    <label for="hydro-area">Area</label>
++                    <select id="hydro-area">
++                        <option value="auto" selected>Print area, else tile, else map view</option>
++                        <option value="tile">Selected tile</option>
++                        <option value="print">Print area</option>
++                        <option value="view">Map view</option>
++                    </select>
++                </div>
++                <div class="ctrl">
++                    <label for="hydro-res">Resolution</label>
++                    <select id="hydro-res">
++                        <option value="auto" selected>Auto (0.5 m small areas, 1 m up to ~2 km², else 2 m)</option>
++                        <option value="0.5">0.5 m (swissALTI3D native)</option>
++                        <option value="1">1 m</option>
++                        <option value="2">2 m</option>
++                    </select>
++                </div>
++                <div class="ctrl">
++                    <label><input id="hydro-buildings" type="checkbox" checked> Buildings as obstacles (swissBUILDINGS3D)</label>
++                    <button id="hydro-run" type="button">Analyse surface runoff</button>
++                </div>
++                <div class="ctrl">
++                    <label for="hydro-overlay">Map</label>
++                    <select id="hydro-overlay">
++                        <option value="acc" selected>Flow accumulation</option>
++                        <option value="depth">Ponding depth (Senken)</option>
++                        <option value="twi">Wetness index</option>
++                        <option value="slope">Slope</option>
++                        <option value="bafu">BAFU Gefährdungskarte Oberflächenabfluss (official)</option>
++                        <option value="none">No map, lines only</option>
++                    </select>
++                    <div id="hydro-legend" class="section-info"></div>
++                </div>
++                <div class="ctrl">
++                    <label for="hydro-threshold">Flow lines from an upstream area of</label>
++                    <select id="hydro-threshold">
++                        <option value="100">100 m²</option>
++                        <option value="250">250 m²</option>
++                        <option value="500">500 m²</option>
++                        <option value="1000" selected>1'000 m²</option>
++                        <option value="2500">2'500 m²</option>
++                        <option value="10000">1 ha</option>
++                        <option value="50000">5 ha</option>
++                    </select>
++                    <label><input id="hydro-smooth" type="checkbox" checked> Smooth lines</label>
++                </div>
++                <div class="ctrl two">
++                    <div>
++                        <label for="hydro-sink-depth">Ponding deeper than</label>
++                        <select id="hydro-sink-depth">
++                            <option value="0.05">5 cm</option>
++                            <option value="0.1" selected>10 cm</option>
++                            <option value="0.25">25 cm</option>
++                            <option value="0.5">50 cm</option>
++                        </select>
++                    </div>
++                    <div>
++                        <label for="hydro-sink-volume">and larger than</label>
++                        <select id="hydro-sink-volume">
++                            <option value="0.5">0.5 m³</option>
++                            <option value="1" selected>1 m³</option>
++                            <option value="5">5 m³</option>
++                            <option value="25">25 m³</option>
++                        </select>
++                    </div>
++                </div>
++                <div class="ctrl two">
++                    <button id="hydro-path" type="button" disabled>Drop of water…</button>
++                    <button id="hydro-catchment" type="button" disabled>Catchment…</button>
++                </div>
++                <div class="ctrl">
++                    <button id="hydro-clear-picks" type="button" disabled>Clear paths and catchments</button>
++                </div>
++                <div class="ctrl">
++                    <label><input id="hydro-show-map" type="checkbox" checked> Show on map</label>
++                    <label><input id="hydro-show-3d" type="checkbox" checked> Show in 3D (on the terrain)</label>
++                </div>
++                <div class="ctrl">
++                    <label><input id="hydro-dxf-3d" type="checkbox" checked> DXF on the terrain (3D polylines)</label>
++                    <label><input id="hydro-dxf-local" type="checkbox"> DXF with local origin (for Rhino)</label>
++                </div>
++                <div class="ctrl">
++                    <button id="hydro-dxf" type="button" disabled>DXF</button>
++                    <button id="hydro-geojson" type="button" disabled>GeoJSON</button>
++                    <button id="hydro-png" type="button" disabled>Map PNG + PGW</button>
++                    <button id="hydro-asc" type="button" disabled>Map ASCII grid</button>
++                </div>
++                <div id="hydro-info" class="section-info">
++                    Surface runoff from swissALTI3D: flow lines, drop paths, catchments and ponding areas, in LV95.
++                    Indicative only – no rain intensity, infiltration, sewers, culverts or kerbs. The official
++                    BAFU map (rare events, &gt; 100 years) can be shown for comparison.
++                </div>
++            </div>
++        </details>
++
++        <details class="fold">
+             <summary>Surfaces</summary>
+             <div class="fold-body">
+                 <div class="ctrl">
+@@ -343,7 +487,7 @@
+             </div>
+         </details>
+ 
+-        <details class="fold" open>
++        <details class="fold">
+             <summary>3D print (STL)</summary>
+             <div class="fold-body">
+                 <div class="ctrl">
+@@ -370,9 +514,10 @@
+                     </select>
+                     <label for="print-detail" class="control-label">Detail</label>
+                     <select id="print-detail">
++                        <option value="auto" selected>Auto (about 0.2 mm on the print)</option>
++                        <option value="full">Full swissALTI3D (0.5 m, large file)</option>
++                        <option value="500">Medium (500 cells per side)</option>
+                         <option value="300">Coarse (300 cells per side)</option>
+-                        <option value="500" selected>Medium (500)</option>
+-                        <option value="800">Fine (800, large file)</option>
+                     </select>
+                     <span class="control-label">Print area (LV95, max. 2000 × 2000 m – may cross tile borders)</span>
+                     <label>Centre E <input id="print-ce" type="number" step="10"></label>
+@@ -395,15 +540,16 @@
+                     <button id="print-all-pos" type="button">Positive</button>
+                     <button id="print-all-neg" type="button">Negative mould</button>
+                     <div class="section-info">
+-                        Closed solids in millimetres from swissALTI3D and swissBUILDINGS3D, loaded for the print
+-                        area itself. The mould is mirrored and has a rim: pour into it and turn the cast over.
+-                        Roof overhangs become vertical (printable without supports).
++                        Closed solids in millimetres at the chosen scale, loaded for the print area itself:
++                        terrain from swissALTI3D, buildings with their original swissBUILDINGS3D faces, exactly as in
++                        the 3D view – in the positive and in the mould. The mould is mirrored and has a rim: pour into
++                        it and turn the cast over.
+                     </div>
+                 </div>
+             </div>
+         </details>
+ 
+-        <details class="fold" open>
++        <details class="fold">
+             <summary>Light &amp; atmosphere</summary>
+             <div class="fold-body">
+                 <div class="ctrl">
+@@ -447,7 +593,7 @@
+             </div>
+         </details>
+ 
+-        <details class="fold" open>
++        <details class="fold">
+             <summary>Render image</summary>
+             <div class="fold-body">
+                 <div class="ctrl">
+@@ -473,7 +619,7 @@
+             </div>
+         </details>
+ 
+-        <details class="fold" open>
++        <details class="fold">
+             <summary>Appearance</summary>
+             <div class="fold-body">
+ 
+@@ -553,7 +699,7 @@
+             </div>
+         </details>
+ 
+-        <details class="fold" open>
++        <details class="fold">
+             <summary>Navigation</summary>
+             <div class="fold-body">
+                 <div class="ctrl">
+@@ -566,7 +712,7 @@
+             </div>
+         </details>
+ 
+-        <details class="fold" open>
++        <details class="fold">
+             <summary>Sections</summary>
+             <div class="fold-body">
+                 <div class="section-buttons">
+@@ -578,7 +724,7 @@
+             </div>
+         </details>
+ 
+-        <details class="fold" open>
++        <details class="fold">
+             <summary>Export (full resolution)</summary>
+             <div class="fold-body">
+                 <p class="hint">Reads every point of the COPC file, not just what is in view. Output is an uncompressed LAS 1.4 file (point format 7, with RGB) in LV95.</p>
+@@ -690,6 +836,8 @@
+ <script src="./export.js"></script>
+ <script src="./atmosphere.js"></script>
+ <script src="./trees.js"></script>
++<script src="./parcels.js"></script>
++<script src="./hydro.js"></script>
+ <script src="./buildings3d.js"></script>
+ <script src="./surfaces.js"></script>
+ <script src="./figures.js"></script>
+diff --git a/parcels.js b/parcels.js
+new file mode 100644
+index 0000000..eaf2778
+--- /dev/null
++++ b/parcels.js
+@@ -0,0 +1,903 @@
++/*
++ * Swiss LiDAR Viewer - parcel boundaries (Liegenschaften, amtliche Vermessung)
++ *
++ * Source: geodienste.ch, the cantons' aggregation of the cadastral survey
++ * (MGDM DM.01-AV-CH), via OGC API Features "AV: Standard":
++ *
++ *   https://geodienste.ch/db/av_0/deu/ogcapi/collections/<id>/items
++ *
++ *   RESF       legally valid parcels (Liegenschaften)
++ *   RESFPROJ   projected parcels (in mutation)
++ *   DPRSF      distinct and permanent rights (SDR, Baurechte) and mines
++ *   DPRSFPROJ  projected SDR
++ *
++ * Requested directly in LV95 (crs / bbox-crs = EPSG:2056), as GeoJSON.
++ * Fallback: the geo.admin.ch identify service on the cadastral web map.
++ *
++ * Open data in most cantons. JU, LU, NE, NW, OW and VD require a contract for
++ * vector data, so anonymous requests there return nothing.
++ *
++ * Finding parcels: parcel number or address (geo.admin.ch search, origin
++ * "parcel"), a click on the map, the current tile, or the map view.
++ *
++ * Display: Leaflet polygons (click to select) and, optionally, boundary lines
++ * draped on swissALTI3D in the 3D view.
++ *
++ * Export (selected parcels, or all loaded): GeoJSON, DXF (2D or draped 3D,
++ * absolute LV95 or local origin), CSV with WKT. Coordinates are LV95.
++ *
++ * Not legally binding: only an extract from the cantonal cadastral survey is.
++ */
++
++(function () {
++    "use strict";
++
++    const AV_OGC = "https://geodienste.ch/db/av_0/deu/ogcapi";
++    const CRS_2056 = "http://www.opengis.net/def/crs/EPSG/0/2056";
++    const IDENTIFY_URL = "https://api3.geo.admin.ch/rest/services/ech/MapServer/identify";
++    const FALLBACK_LAYER = "ch.kantone.cadastralwebmap-farbe";
++    const RESTRICTED_CANTONS = "JU, LU, NE, NW, OW, VD";
++
++    const KINDS = {
++        RESF:      { label: "Parcel",            dxf: "AV_PARZELLE",      aci: 1, color: "#d62828", dash: null },
++        RESFPROJ:  { label: "Projected parcel",  dxf: "AV_PARZELLE_PROJ", aci: 30, color: "#f77f00", dash: "6 4" },
++        DPRSF:     { label: "Right (SDR)",       dxf: "AV_SDR",           aci: 6, color: "#7b2cbf", dash: "2 4" },
++        DPRSFPROJ: { label: "Projected right",   dxf: "AV_SDR_PROJ",      aci: 200, color: "#b185db", dash: "2 4" }
++    };
++
++    const MAX_AREA_M2 = 4e6;          // largest box loaded at once (2 km x 2 km)
++    const PAGE_LIMIT = 500;
++    const DRAPE_STEP = 2;             // m between draped vertices
++    const DRAPE_LIFT = 0.3;           // m above the terrain in 3D
++
++    const state = {
++        parcels: new Map(),           // key -> parcel
++        layer: null,                  // Leaflet layer group
++        group3d: null,                // THREE group
++        busy: false,
++        picking: false,
++        pickHandler: null,
++        abort: null,
++        source: ""
++    };
++
++    const el = id => document.getElementById(id);
++
++    function setInfo(text) {
++        const info = el("parcels-info");
++        if (info) info.textContent = text;
++    }
++
++    /* ============================================================
++       GEOMETRY (pure)
++       ============================================================ */
++
++    /* Coordinates to LV95 [E, N], whatever the server sent. */
++    function toLV95([a, b]) {
++        if (a > 2e6 && b > 1e6 && b < 2e6) return [a, b];               // E, N
++        if (b > 2e6 && a > 1e6 && a < 2e6) return [b, a];               // N, E
++        if (Math.abs(a) <= 180 && Math.abs(b) <= 90) {                  // lon, lat
++            const lonLat = a > 20 ? [b, a] : [a, b];                     // lat, lon
++            return proj4("EPSG:4326", "EPSG:2056", lonLat);
++        }
++        return [a, b];
++    }
++
++    /* GeoJSON geometry -> [[outer, hole, ...], ...] in LV95, rings open. */
++    function polygonsOf(geometry) {
++        if (!geometry) return [];
++        const open = ring => {
++            const r = ring.map(toLV95);
++            const f = r[0], l = r[r.length - 1];
++            if (r.length > 1 && f[0] === l[0] && f[1] === l[1]) r.pop();
++            return r;
++        };
++        if (geometry.type === "Polygon") return [geometry.coordinates.map(open)];
++        if (geometry.type === "MultiPolygon") return geometry.coordinates.map(p => p.map(open));
++        if (geometry.type === "GeometryCollection") return (geometry.geometries || []).flatMap(polygonsOf);
++        // ESRI JSON (identify without geometryFormat=geojson)
++        if (Array.isArray(geometry.rings)) return geometry.rings.map(r => [open(r)]);
++        return [];
++    }
++
++    function ringArea(ring) {
++        let s = 0;
++        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
++            s += (ring[j][0] - ring[i][0]) * (ring[j][1] + ring[i][1]);
++        }
++        return s / 2;
++    }
++
++    function ringLength(ring) {
++        let s = 0;
++        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
++            s += Math.hypot(ring[i][0] - ring[j][0], ring[i][1] - ring[j][1]);
++        }
++        return s;
++    }
++
++    function polygonsArea(polys) {
++        return polys.reduce((sum, rings) =>
++            sum + Math.abs(ringArea(rings[0])) - rings.slice(1).reduce((h, r) => h + Math.abs(ringArea(r)), 0), 0);
++    }
++
++    function insideRing(ring, e, n) {
++        let inside = false;
++        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
++            const [xi, yi] = ring[i], [xj, yj] = ring[j];
++            if ((yi > n) !== (yj > n) && e < (xj - xi) * (n - yi) / (yj - yi) + xi) inside = !inside;
++        }
++        return inside;
++    }
++
++    function containsPoint(polys, e, n) {
++        return polys.some(rings => insideRing(rings[0], e, n) && !rings.slice(1).some(h => insideRing(h, e, n)));
++    }
++
++    /* A label point inside the largest polygon (centroid, or a scanline midpoint). */
++    function labelPoint(polys) {
++        let best = null, bestA = -1;
++        for (const rings of polys) {
++            const a = Math.abs(ringArea(rings[0]));
++            if (a > bestA) { bestA = a; best = rings; }
++        }
++        if (!best) return null;
++
++        const outer = best[0];
++        let cx = 0, cy = 0, a6 = 0;
++        for (let i = 0, j = outer.length - 1; i < outer.length; j = i++) {
++            const f = outer[j][0] * outer[i][1] - outer[i][0] * outer[j][1];
++            cx += (outer[j][0] + outer[i][0]) * f;
++            cy += (outer[j][1] + outer[i][1]) * f;
++            a6 += f * 3;
++        }
++        if (a6 !== 0) {
++            const c = [cx / a6, cy / a6];
++            if (containsPoint([best], c[0], c[1])) return c;
++        }
++
++        // scanline through the vertical middle: midpoint of the widest span
++        const ys = outer.map(p => p[1]);
++        const y = (Math.min(...ys) + Math.max(...ys)) / 2;
++        const xs = [];
++        for (const ring of best) {
++            for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
++                const [xi, yi] = ring[i], [xj, yj] = ring[j];
++                if ((yi > y) !== (yj > y)) xs.push(xi + (y - yi) * (xj - xi) / (yj - yi));
++            }
++        }
++        xs.sort((p, q) => p - q);
++        let span = null;
++        for (let i = 0; i + 1 < xs.length; i += 2) {
++            if (!span || xs[i + 1] - xs[i] > span[1] - span[0]) span = [xs[i], xs[i + 1]];
++        }
++        return span ? [(span[0] + span[1]) / 2, y] : outer[0];
++    }
++
++    /* Ring -> closed vertex list with extra vertices every `step` m. */
++    function densify(ring, step) {
++        const out = [];
++        for (let i = 0; i < ring.length; i++) {
++            const a = ring[i], b = ring[(i + 1) % ring.length];
++            const n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / step));
++            for (let k = 0; k < n; k++) out.push([a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n]);
++        }
++        out.push(out[0]);
++        return out;
++    }
++
++    /* ============================================================
++       ATTRIBUTES
++       ============================================================ */
++
++    function pick(props, names) {
++        const keys = Object.keys(props || {});
++        for (const name of names) {
++            const key = keys.find(k => k.toLowerCase() === name);
++            if (key && props[key] !== null && props[key] !== "") return String(props[key]);
++        }
++        return "";
++    }
++
++    function makeParcel(feature, kind) {
++        const props = feature.properties || feature.attributes || {};
++        const polygons = polygonsOf(feature.geometry);
++        if (!polygons.length) return null;
++
++        const number = pick(props, ["number", "nummer", "numero", "label", "parcel_number", "parzellennummer"]);
++        const egrid = pick(props, ["egris_egrid", "egrid", "egris_egrid_txt"]);
++        const nbident = pick(props, ["identnd", "nbident", "ident_nd"]);
++        const bfs = pick(props, ["bfsnr", "bfs_nr", "fosnr", "gemeinde_bfs", "bfs"]);
++        const canton = pick(props, ["kanton", "canton", "ak"]);
++
++        const first = polygons[0][0][0];
++        const key = `${kind}|${egrid || `${nbident}|${number}|${bfs}` || feature.id || ""}|${first[0].toFixed(2)},${first[1].toFixed(2)}`;
++
++        const area = polygonsArea(polygons);
++
++        return {
++            key, kind, number, egrid, nbident, bfs, canton, props, polygons,
++            area,
++            perimeter: polygons.reduce((s, rings) => s + rings.reduce((t, r) => t + ringLength(r), 0), 0),
++            label: labelPoint(polygons),
++            selected: false
++        };
++    }
++
++    function title(p) {
++        return p.number ? `${KINDS[p.kind]?.label || p.kind} ${p.number}` : (KINDS[p.kind]?.label || p.kind);
++    }
++
++    /* ============================================================
++       LOADING
++       ============================================================ */
++
++    class AccessError extends Error {}
++
++    async function fetchOgc(kind, box, signal) {
++        let url = new URL(`${AV_OGC}/collections/${kind}/items`);
++        url.searchParams.set("f", "json");
++        url.searchParams.set("limit", String(PAGE_LIMIT));
++        url.searchParams.set("bbox", [box.minE, box.minN, box.maxE, box.maxN].map(v => v.toFixed(2)).join(","));
++        url.searchParams.set("bbox-crs", CRS_2056);
++        url.searchParams.set("crs", CRS_2056);
++
++        const features = [];
++
++        for (let page = 0; url && page < 40; page++) {
++            const response = await fetch(url, { signal, headers: { Accept: "application/geo+json, application/json" } });
++
++            if (response.status === 401 || response.status === 403) {
++                throw new AccessError(`geodienste.ch refused access (${response.status})`);
++            }
++            if (!response.ok) throw new Error(`geodienste.ch ${kind}: HTTP ${response.status}`);
++
++            const data = await response.json();
++            const batch = data.features || [];
++            features.push(...batch);
++
++            const next = (data.links || []).find(l => l.rel === "next");
++            url = next && batch.length ? new URL(next.href, url) : null;
++
++            setInfo(`Loading ${KINDS[kind].label.toLowerCase()}s… ${features.length}`);
++        }
++
++        return features;
++    }
++
++    /* geo.admin.ch identify on the cadastral web map (parcels only). */
++    async function fetchIdentify(box, signal) {
++        const url = new URL(IDENTIFY_URL);
++        const extent = [box.minE, box.minN, box.maxE, box.maxN].join(",");
++        const params = {
++            geometry: extent,
++            geometryType: "esriGeometryEnvelope",
++            layers: `all:${FALLBACK_LAYER}`,
++            mapExtent: extent,
++            imageDisplay: "1000,1000,96",
++            tolerance: "0",
++            sr: "2056",
++            returnGeometry: "true",
++            geometryFormat: "geojson",
++            limit: "200"
++        };
++        for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
++
++        const response = await fetch(url, { signal });
++        if (!response.ok) throw new Error(`geo.admin.ch identify: HTTP ${response.status}`);
++        return ((await response.json()).results || []).filter(f => f.geometry);
++    }
++
++    function wantedKinds() {
++        const kinds = ["RESF"];
++        if (el("parcels-proj")?.checked) kinds.push("RESFPROJ");
++        if (el("parcels-sdr")?.checked) kinds.push("DPRSF", ...(el("parcels-proj")?.checked ? ["DPRSFPROJ"] : []));
++        return kinds;
++    }
++
++    /* Loads all parcels touching box. Returns the parcels of this request. */
++    async function loadBox(box) {
++        const area = (box.maxE - box.minE) * (box.maxN - box.minN);
++        if (area > MAX_AREA_M2) {
++            throw new Error(`Area too large (${(area / 1e6).toFixed(1)} km²). Zoom in to 2 km × 2 km or less.`);
++        }
++
++        state.abort?.abort();
++        state.abort = new AbortController();
++        const signal = state.abort.signal;
++
++        const found = [];
++        let viaOgc = true;
++
++        try {
++            for (const kind of wantedKinds()) {
++                for (const f of await fetchOgc(kind, box, signal)) {
++                    const p = makeParcel(f, kind);
++                    if (p) found.push(p);
++                }
++            }
++            state.source = "geodienste.ch (AV, OGC API Features)";
++        } catch (error) {
++            if (error.name === "AbortError") throw error;
++            console.warn("[parcels] geodienste.ch failed, trying geo.admin.ch:", error);
++            viaOgc = false;
++
++            const features = await fetchIdentify(box, signal);
++            for (const f of features) {
++                const p = makeParcel(f, "RESF");
++                if (p) found.push(p);
++            }
++            state.source = "geo.admin.ch identify (cadastral web map)";
++
++            if (!found.length) {
++                throw new Error(error instanceof AccessError
++                    ? `No access to the parcel data here. Cantons ${RESTRICTED_CANTONS} release vector data only with a contract.`
++                    : `Could not load parcels (${error.message}).`);
++            }
++        }
++
++        const added = [];
++        for (const p of found) {
++            if (!state.parcels.has(p.key)) {
++                state.parcels.set(p.key, p);
++                added.push(p);
++            } else {
++                added.push(state.parcels.get(p.key));
++            }
++        }
++
++        if (!found.length && viaOgc) {
++            setInfo(`No parcels returned for this area. If it lies in ${RESTRICTED_CANTONS}, the canton releases vector data only with a contract.`);
++        }
++
++        return added;
++    }
++
++    function tileBox() {
++        if (!currentTile || typeof swissTileExtentLV95 !== "function") return null;
++        return swissTileExtentLV95(0);
++    }
++
++    function mapBox() {
++        if (!map) return null;
++        const b = map.getBounds();
++        const corners = [b.getSouthWest(), b.getNorthWest(), b.getNorthEast(), b.getSouthEast()]
++            .map(c => proj4("EPSG:4326", "EPSG:2056", [c.lng, c.lat]));
++        return {
++            minE: Math.min(...corners.map(c => c[0])), maxE: Math.max(...corners.map(c => c[0])),
++            minN: Math.min(...corners.map(c => c[1])), maxN: Math.max(...corners.map(c => c[1]))
++        };
++    }
++
++    async function run(label, task) {
++        if (state.busy) return;
++        state.busy = true;
++        updateButtons();
++        setInfo(label);
++        try {
++            await task();
++        } catch (error) {
++            if (error.name !== "AbortError") {
++                console.error("[parcels]", error);
++                setInfo(error.message);
++            }
++        } finally {
++            state.busy = false;
++            updateButtons();
++        }
++    }
++
++    function loadArea(which) {
++        run("Loading parcels…", async () => {
++            const box = which === "tile" ? tileBox() : mapBox();
++            if (!box) throw new Error(which === "tile" ? "Select a tile first." : "The map is not ready.");
++            const parcels = await loadBox(box);
++            refresh();
++            if (parcels.length) setInfo(`${parcels.length} parcel(s) loaded from ${state.source}. Click parcels on the map to select them for export.`);
++        });
++    }
++
++    /* Parcel(s) at one LV95 point: loads a small box and selects what contains it. */
++    function loadAtPoint(e, n, zoom = true) {
++        return run("Looking up the parcel…", async () => {
++            const parcels = await loadBox({ minE: e - 5, minN: n - 5, maxE: e + 5, maxN: n + 5 });
++            const hits = parcels.filter(p => containsPoint(p.polygons, e, n));
++
++            if (!hits.length) {
++                refresh();
++                if (parcels.length) setInfo("No parcel contains this point exactly; the neighbours were loaded.");
++                return;
++            }
++
++            for (const p of hits) p.selected = true;
++            refresh();
++
++            if (zoom && map && state.layer) {
++                const bounds = L.latLngBounds(hits.flatMap(p => p.polygons[0][0].map(lv95ToLatLng)));
++                map.fitBounds(bounds.pad(0.6), { maxZoom: 19 });
++            }
++
++            setInfo(hits.map(p => `${title(p)}${p.egrid ? ` (${p.egrid})` : ""}, ${Math.round(p.area)} m²`).join("; ") + " selected.");
++        });
++    }
++
++    /* ============================================================
++       SEARCH (geo.admin.ch, parcels and addresses)
++       ============================================================ */
++
++    async function search() {
++        const query = el("parcels-search")?.value.trim();
++        const list = el("parcels-results");
++        if (!query || !list) return;
++
++        list.innerHTML = "";
++        setInfo(`Searching ${query}…`);
++
++        try {
++            const url = new URL(CONFIG.SEARCH_URL || "https://api3.geo.admin.ch/rest/services/ech/SearchServer");
++            url.searchParams.set("searchText", query);
++            url.searchParams.set("type", "locations");
++            url.searchParams.set("origins", "parcel,address");
++            url.searchParams.set("sr", "2056");
++            url.searchParams.set("limit", "12");
++
++            const response = await fetch(url);
++            if (!response.ok) throw new Error(`search failed (${response.status})`);
++            const results = (await response.json()).results || [];
++
++            // parcels first
++            results.sort((a, b) => (a.attrs?.origin === "parcel" ? 0 : 1) - (b.attrs?.origin === "parcel" ? 0 : 1));
++
++            for (const r of results) {
++                const attrs = r.attrs || {};
++                const lat = Number(attrs.lat), lon = Number(attrs.lon);
++                if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
++
++                const button = document.createElement("button");
++                button.type = "button";
++                button.className = "search-result";
++                button.textContent = `${attrs.origin === "parcel" ? "Parcel" : "Address"}: ${String(attrs.label || "").replace(/<[^>]*>/g, "").trim()}`;
++                button.addEventListener("click", () => {
++                    const [e, n] = proj4("EPSG:4326", "EPSG:2056", [lon, lat]);
++                    loadAtPoint(e, n);
++                });
++                list.appendChild(button);
++            }
++
++            setInfo(list.children.length
++                ? "Choose a result to load and select its parcel."
++                : "Nothing found. Try “municipality number”, e.g. “Köniz 1234”, or an address.");
++        } catch (error) {
++            setInfo(`Search failed: ${error.message}`);
++        }
++    }
++
++    function togglePick() {
++        if (!map) return;
++        state.picking = !state.picking;
++        const button = el("parcels-pick");
++        if (button) button.textContent = state.picking ? "Click a parcel on the map… (cancel)" : "Pick a parcel on the map";
++        map.getContainer().style.cursor = state.picking ? "crosshair" : "";
++
++        if (state.picking) {
++            state.pickHandler = event => {
++                state.picking = false;
++                state.pickHandler = null;
++                if (button) button.textContent = "Pick a parcel on the map";
++                map.getContainer().style.cursor = "";
++                const [e, n] = proj4("EPSG:4326", "EPSG:2056", [event.latlng.lng, event.latlng.lat]);
++                loadAtPoint(e, n, false);
++            };
++            map.once("click", state.pickHandler);
++        } else if (state.pickHandler) {
++            map.off("click", state.pickHandler);     // only ours, not the app's handlers
++            state.pickHandler = null;
++        }
++    }
++
++    /* ============================================================
++       DISPLAY: map
++       ============================================================ */
++
++    function lv95ToLatLng([e, n]) {
++        const [lon, lat] = proj4("EPSG:2056", "EPSG:4326", [e, n]);
++        return [lat, lon];
++    }
++
++    function styleFor(p) {
++        const k = KINDS[p.kind] || KINDS.RESF;
++        return {
++            color: k.color,
++            weight: p.selected ? 3 : 1.5,
++            dashArray: k.dash,
++            fillColor: k.color,
++            fillOpacity: p.selected ? 0.28 : 0.04
++        };
++    }
++
++    function drawMap() {
++        if (!map || typeof L === "undefined") return;
++
++        if (!state.layer) state.layer = L.layerGroup().addTo(map);
++        state.layer.clearLayers();
++        if (el("parcels-show-map") && !el("parcels-show-map").checked) return;
++
++        for (const p of state.parcels.values()) {
++            const latlngs = p.polygons.map(rings => rings.map(r => r.map(lv95ToLatLng)));
++            const poly = L.polygon(latlngs, styleFor(p));
++            poly.bindTooltip(`${title(p)}${p.egrid ? `<br>${p.egrid}` : ""}<br>${Math.round(p.area)} m²`, { sticky: true });
++            poly.on("click", event => {
++                if (state.picking) return;
++                L.DomEvent.stopPropagation(event);
++                p.selected = !p.selected;
++                poly.setStyle(styleFor(p));
++                renderList();
++                draw3d();
++            });
++            poly.addTo(state.layer);
++        }
++    }
++
++    /* ============================================================
++       DISPLAY: 3D (boundary lines on swissALTI3D)
++       ============================================================ */
++
++    function worldOffset(extent) {
++        try {
++            const box = currentPointCloud?.boundingBox?.clone();
++            if (!box) return [0, 0];
++            if (currentPointCloud.matrixWorld && !currentPointCloud.isLaz) box.applyMatrix4(currentPointCloud.matrixWorld);
++            const dx = box.min.x - extent.minE, dy = box.min.y - extent.minN;
++            if (Math.abs(dx) > 100000 || Math.abs(dy) > 100000) return [dx, dy];
++        } catch (error) { /* keep LV95 */ }
++        return [0, 0];
++    }
++
++    function terrainKey() {
++        return currentTile && typeof tileKey === "function" ? tileKey(currentTile, 0) : null;
++    }
++
++    function zAt(e, n) {
++        return typeof swissAltiAt === "function" ? swissAltiAt(e, n, terrainKey()) : NaN;
++    }
++
++    function clear3d() {
++        if (!state.group3d) return;
++        state.group3d.parent?.remove(state.group3d);
++        state.group3d.traverse(o => { o.geometry?.dispose?.(); o.material?.dispose?.(); });
++        state.group3d = null;
++        window.ATMO?.invalidate?.();
++    }
++
++    async function draw3d() {
++        clear3d();
++        if (!el("parcels-show-3d")?.checked || !state.parcels.size) return;
++        if (typeof viewer === "undefined" || !viewer || !currentTile || typeof THREE === "undefined") return;
++
++        try {
++            if (typeof swissEnsureAlti === "function") await swissEnsureAlti();
++        } catch (error) {
++            setInfo("3D view needs swissALTI3D for this tile, which could not be loaded.");
++            return;
++        }
++
++        const extent = swissTileExtentLV95(0);
++        const [dx, dy] = worldOffset(extent);
++        const group = new THREE.Group();
++        group.name = "parcels";
++
++        for (const p of state.parcels.values()) {
++            const positions = [];
++            for (const rings of p.polygons) {
++                for (const ring of rings) {
++                    const pts = densify(ring, DRAPE_STEP);
++                    for (let i = 0; i + 1 < pts.length; i++) {
++                        const za = zAt(pts[i][0], pts[i][1]), zb = zAt(pts[i + 1][0], pts[i + 1][1]);
++                        if (!(za === za && zb === zb)) continue;          // outside the terrain
++                        positions.push(pts[i][0] + dx, pts[i][1] + dy, za + DRAPE_LIFT,
++                            pts[i + 1][0] + dx, pts[i + 1][1] + dy, zb + DRAPE_LIFT);
++                    }
++                }
++            }
++            if (!positions.length) continue;
++
++            const geometry = new THREE.BufferGeometry();
++            const attr = new THREE.Float32BufferAttribute(positions, 3);
++            if (typeof geometry.setAttribute === "function") geometry.setAttribute("position", attr);
++            else geometry.addAttribute("position", attr);
++
++            const material = new THREE.LineBasicMaterial({
++                color: new THREE.Color(KINDS[p.kind]?.color || "#d62828"),
++                transparent: true,
++                opacity: p.selected ? 1 : 0.55,
++                depthTest: true
++            });
++            const lines = new THREE.LineSegments(geometry, material);
++            lines.renderOrder = 10;
++            group.add(lines);
++        }
++
++        state.group3d = group;
++        viewer.scene.scene.add(group);
++        window.ATMO?.invalidate?.();
++    }
++
++    /* ============================================================
++       LIST
++       ============================================================ */
++
++    function sorted() {
++        return [...state.parcels.values()].sort((a, b) =>
++            (b.selected - a.selected) || a.kind.localeCompare(b.kind) ||
++            a.number.localeCompare(b.number, undefined, { numeric: true }));
++    }
++
++    function renderList() {
++        const list = el("parcels-list");
++        if (!list) return;
++        list.innerHTML = "";
++
++        for (const p of sorted().slice(0, 300)) {
++            const row = document.createElement("label");
++            row.className = "parcels-row";
++            const box = document.createElement("input");
++            box.type = "checkbox";
++            box.checked = p.selected;
++            box.addEventListener("change", () => {
++                p.selected = box.checked;
++                drawMap();
++                draw3d();
++                updateButtons();
++            });
++            const text = document.createElement("span");
++            text.textContent = `${title(p)} · ${Math.round(p.area).toLocaleString("de-CH")} m²${p.egrid ? ` · ${p.egrid}` : ""}`;
++            row.append(box, text);
++            list.appendChild(row);
++        }
++
++        if (state.parcels.size > 300) {
++            const more = document.createElement("div");
++            more.className = "hint";
++            more.textContent = `${state.parcels.size - 300} more not listed (select them on the map).`;
++            list.appendChild(more);
++        }
++
++        updateButtons();
++    }
++
++    function refresh() {
++        drawMap();
++        renderList();
++        draw3d();
++    }
++
++    function selection() {
++        const all = [...state.parcels.values()];
++        const chosen = all.filter(p => p.selected);
++        return chosen.length ? chosen : all;
++    }
++
++    function updateButtons() {
++        const n = state.parcels.size;
++        const s = [...state.parcels.values()].filter(p => p.selected).length;
++        for (const id of ["parcels-geojson", "parcels-dxf", "parcels-csv", "parcels-clear", "parcels-select-all", "parcels-select-none"]) {
++            if (el(id)) el(id).disabled = !n || state.busy;
++        }
++        for (const id of ["parcels-tile", "parcels-view", "parcels-pick", "parcels-search-button"]) {
++            if (el(id)) el(id).disabled = state.busy;
++        }
++        if (el("parcels-tile") && !currentTile) el("parcels-tile").disabled = true;
++        const count = el("parcels-count");
++        if (count) count.textContent = n ? `${s ? `${s} selected of ` : ""}${n}` : "0";
++        const scope = el("parcels-export-scope");
++        if (scope) scope.textContent = n ? (s ? `Exports the ${s} selected parcel(s).` : `Nothing selected: exports all ${n} loaded parcels.`) : "";
++    }
++
++    /* ============================================================
++       EXPORT
++       ============================================================ */
++
++    const DISCLAIMER = "Not legally binding. Only an extract from the cantonal cadastral survey is.";
++
++    function download(name, text, type) {
++        const blob = new Blob([text], { type });
++        const a = document.createElement("a");
++        a.href = URL.createObjectURL(blob);
++        a.download = name;
++        document.body.appendChild(a);
++        a.click();
++        setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
++        window.usageCounter?.hit("downloads");
++    }
++
++    function baseName(parcels) {
++        if (parcels.length === 1 && parcels[0].number) {
++            return `parcel_${(parcels[0].egrid || parcels[0].number).replace(/[^\w-]+/g, "_")}`;
++        }
++        const tile = typeof swissKmTileId === "function" ? swissKmTileId(currentTile) : null;
++        return `parcels_${tile || new Date().toISOString().slice(0, 10)}`;
++    }
++
++    function exportGeoJson() {
++        const parcels = selection();
++        const round = v => Math.round(v * 1000) / 1000;
++        const ring = r => [...r, r[0]].map(([e, n]) => [round(e), round(n)]);
++
++        const collection = {
++            type: "FeatureCollection",
++            name: baseName(parcels),
++            crs: { type: "name", properties: { name: "urn:ogc:def:crs:EPSG::2056" } },
++            features: parcels.map(p => ({
++                type: "Feature",
++                properties: {
++                    kind: p.kind, number: p.number, egrid: p.egrid, nbident: p.nbident,
++                    area_m2: round(p.area), perimeter_m: round(p.perimeter),
++                    source: state.source,
++                    ...p.props
++                },
++                geometry: p.polygons.length === 1
++                    ? { type: "Polygon", coordinates: p.polygons[0].map(ring) }
++                    : { type: "MultiPolygon", coordinates: p.polygons.map(rs => rs.map(ring)) }
++            }))
++        };
++
++        download(`${baseName(parcels)}_LV95.geojson`, JSON.stringify(collection), "application/geo+json");
++    }
++
++    function exportCsv() {
++        const parcels = selection();
++        const f = v => v.toFixed(3);
++        const wkt = p => {
++            const ring = r => `(${[...r, r[0]].map(([e, n]) => `${f(e)} ${f(n)}`).join(", ")})`;
++            const poly = rs => `(${rs.map(ring).join(", ")})`;
++            return p.polygons.length === 1 ? `POLYGON ${poly(p.polygons[0])}` : `MULTIPOLYGON (${p.polygons.map(poly).join(", ")})`;
++        };
++        const quote = s => `"${String(s).replace(/"/g, '""')}"`;
++        const rows = ["kind;number;egrid;nbident;area_m2;perimeter_m;label_E;label_N;wkt_lv95"];
++        for (const p of parcels) {
++            rows.push([p.kind, p.number, p.egrid, p.nbident, p.area.toFixed(1), p.perimeter.toFixed(2),
++                p.label ? f(p.label[0]) : "", p.label ? f(p.label[1]) : "", quote(wkt(p))].join(";"));
++        }
++        download(`${baseName(parcels)}_LV95.csv`, "\ufeff" + rows.join("\r\n"), "text/csv");
++    }
++
++    /*
++     * DXF R12 (AC1009): opens in Rhino, AutoCAD, QGIS, Vectorworks, ArchiCAD.
++     * One closed POLYLINE per ring, layers per kind, parcel numbers as TEXT.
++     * opts.drape: 3D polylines on swissALTI3D; opts.origin: [E, N] subtracted.
++     */
++    function buildDxf(parcels, opts) {
++        const [oE, oN] = opts.origin || [0, 0];
++        const f = v => v.toFixed(3);
++        const out = [];
++        const g = (code, value) => out.push(String(code), String(value));
++
++        const used = [...new Set(parcels.map(p => p.kind))];
++
++        g(0, "SECTION"); g(2, "HEADER");
++        g(9, "$ACADVER"); g(1, "AC1009");
++        g(9, "$INSUNITS"); g(70, 6);
++        g(0, "ENDSEC");
++
++        g(0, "SECTION"); g(2, "TABLES");
++        g(0, "TABLE"); g(2, "LAYER"); g(70, used.length * 2);
++        for (const kind of used) {
++            for (const [name, aci] of [[KINDS[kind].dxf, KINDS[kind].aci], [`${KINDS[kind].dxf}_NR`, 7]]) {
++                g(0, "LAYER"); g(2, name); g(70, 0); g(62, aci); g(6, "CONTINUOUS");
++            }
++        }
++        g(0, "ENDTAB");
++        g(0, "ENDSEC");
++
++        g(0, "SECTION"); g(2, "ENTITIES");
++
++        for (const p of parcels) {
++            const layer = KINDS[p.kind].dxf;
++
++            for (const rings of p.polygons) {
++                for (const ring of rings) {
++                    let pts = ring.map(([e, n]) => [e, n, 0]);
++
++                    if (opts.drape) {
++                        pts = densify(ring, DRAPE_STEP).slice(0, -1).map(([e, n]) => [e, n, zAt(e, n)]);
++                        const valid = pts.filter(q => q[2] === q[2]);
++                        const mean = valid.length ? valid.reduce((s, q) => s + q[2], 0) / valid.length : 0;
++                        for (const q of pts) if (!(q[2] === q[2])) q[2] = mean;
++                    }
++
++                    g(0, "POLYLINE"); g(8, layer); g(66, 1);
++                    g(10, 0); g(20, 0); g(30, 0);
++                    g(70, opts.drape ? 9 : 1);                 // 1 closed, 8 3D polyline
++                    for (const [e, n, z] of pts) {
++                        g(0, "VERTEX"); g(8, layer);
++                        g(10, f(e - oE)); g(20, f(n - oN)); g(30, f(z));
++                        if (opts.drape) g(70, 32);
++                    }
++                    g(0, "SEQEND"); g(8, layer);
++                }
++            }
++
++            if (p.number && p.label) {
++                const z = opts.drape ? (zAt(p.label[0], p.label[1]) || 0) : 0;
++                const h = Math.max(0.8, Math.min(4, Math.sqrt(p.area) / 12));
++                g(0, "TEXT"); g(8, `${layer}_NR`);
++                g(10, f(p.label[0] - oE)); g(20, f(p.label[1] - oN)); g(30, f(z));
++                g(40, h.toFixed(2)); g(1, p.number);
++                g(72, 1); g(73, 2);                             // centred
++                g(11, f(p.label[0] - oE)); g(21, f(p.label[1] - oN)); g(31, f(z));
++            }
++        }
++
++        g(0, "ENDSEC");
++        g(0, "EOF");
++        return out.join("\r\n") + "\r\n";
++    }
++
++    async function exportDxf() {
++        const parcels = selection();
++        const drape = el("parcels-dxf-3d")?.checked;
++        const local = el("parcels-dxf-local")?.checked;
++
++        if (drape) {
++            if (!currentTile) { setInfo("Draped 3D export needs a selected tile (for swissALTI3D)."); return; }
++            setInfo("Loading swissALTI3D for draping…");
++            await swissEnsureAlti();
++        }
++
++        let origin = [0, 0];
++        if (local) {
++            let minE = Infinity, minN = Infinity;
++            for (const p of parcels) {
++                for (const [e, n] of p.polygons.flat(2)) { if (e < minE) minE = e; if (n < minN) minN = n; }
++            }
++            origin = [Math.floor(minE / 100) * 100, Math.floor(minN / 100) * 100];
++        }
++
++        const name = `${baseName(parcels)}_LV95${drape ? "_3D" : ""}${local ? `_origin_${origin[0]}_${origin[1]}` : ""}.dxf`;
++        download(name, buildDxf(parcels, { drape, origin }), "application/dxf");
++        setInfo(`${parcels.length} parcel(s) exported. ${DISCLAIMER}`);
++    }
++
++    function clearAll() {
++        state.parcels.clear();
++        state.layer?.clearLayers();
++        clear3d();
++        renderList();
++        if (el("parcels-results")) el("parcels-results").innerHTML = "";
++        setInfo("Parcels cleared.");
++    }
++
++    /* ============================================================
++       INIT
++       ============================================================ */
++
++    function init() {
++        el("parcels-search-button")?.addEventListener("click", search);
++        el("parcels-search")?.addEventListener("keydown", e => { if (e.key === "Enter") search(); });
++        el("parcels-pick")?.addEventListener("click", togglePick);
++        el("parcels-tile")?.addEventListener("click", () => loadArea("tile"));
++        el("parcels-view")?.addEventListener("click", () => loadArea("view"));
++        el("parcels-show-map")?.addEventListener("change", drawMap);
++        el("parcels-show-3d")?.addEventListener("change", draw3d);
++        el("parcels-select-all")?.addEventListener("click", () => { for (const p of state.parcels.values()) p.selected = true; refresh(); });
++        el("parcels-select-none")?.addEventListener("click", () => { for (const p of state.parcels.values()) p.selected = false; refresh(); });
++        el("parcels-clear")?.addEventListener("click", clearAll);
++        el("parcels-geojson")?.addEventListener("click", exportGeoJson);
++        el("parcels-csv")?.addEventListener("click", exportCsv);
++        el("parcels-dxf")?.addEventListener("click", () => exportDxf().catch(err => setInfo(`DXF export failed: ${err.message}`)));
++
++        // the "load for this tile" button depends on the selected tile
++        setInterval(updateButtons, 1500);
++        updateButtons();
++    }
++
++    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
++    else init();
++
++    // for the console and other modules
++    window.swissParcels = {
++        parcels: () => [...state.parcels.values()],
++        loadAtPoint, loadBox: box => loadBox(box).then(p => { refresh(); return p; }),
++        _test: { polygonsOf, polygonsArea, containsPoint, labelPoint, densify, buildDxf, makeParcel }
++    };
++})();
+diff --git a/print.js b/print.js
+index 2de3707..264f3b0 100644
+--- a/print.js
++++ b/print.js
+@@ -9,9 +9,23 @@
+  *   negative   casting mould: the inverted surface, mirrored, with a rim
+  *              around it - pour into it, turn the cast over: positive
+  *
+- * Everything is turned into a height raster (top view, highest surface per
+- * cell) first, so the result is always closed and has no overhangs (roof
+- * overhangs become vertical). Units: millimetres at the chosen scale.
++ * Terrain: a closed height-field solid from swissALTI3D at up to its native
++ * 0.5 m (the terrain data IS a height raster, so this is exact).
++ *
++ * Buildings: the ORIGINAL swissBUILDINGS3D triangles - the same faces as in
++ * the 3D view, not rasterised. Ground vertices are pushed into the terrain
++ * (no gaps on slopes), cuts at the area edge get flat caps.
++ *
++ *   positive   terrain and buildings joined by an exact boolean union into
++ *              one closed solid
++ *   negative   rim block minus the model turned upside down (exact boolean
++ *              subtraction), mirrored north-south as the cast comes out
++ *
++ * The booleans use manifold-3d (WebAssembly, loaded on demand). Buildings
++ * that are not closed solids in the source data, or a failed library load,
++ * fall back gracefully: separate shells (positive) or a 0.25 m raster (mould).
++ *
++ * Units: millimetres at the chosen scale.
+  */
+ 
+ (function () {
+@@ -28,49 +42,229 @@
+      * mm. Returns triangles (Float32Array, 9 numbers each), outward facing.
+      */
+     function solid(nx, ny, step, top) {
+-        const tris = [];
+-        const tri = (a, b, c) => tris.push(...a, ...b, ...c);
+-        const P = (i, j) => [i * step, j * step, top(i, j)];
+-        const B = (i, j) => [i * step, j * step, 0];
++        // heights once, triangles into one preallocated array (millions of
++        // triangles would not fit into a plain JS array)
++        const H = new Float32Array(nx * ny);
++        for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) H[j * nx + i] = top(i, j);
++
++        const count = 2 * (nx - 1) * (ny - 1) + 4 * (nx - 1) + 4 * (ny - 1) + 2 * (nx - 1) + 2 * (ny - 1);
++        const tris = new Float32Array(count * 9);
++        let o = 0;
++        const v = (x, y, z) => { tris[o++] = x; tris[o++] = y; tris[o++] = z; };
++        const P = (i, j) => v(i * step, j * step, H[j * nx + i]);
++        const B = (i, j) => v(i * step, j * step, 0);
+ 
+         // top: counter-clockwise from above (normal up)
+         for (let j = 0; j < ny - 1; j++) {
+             for (let i = 0; i < nx - 1; i++) {
+-                tri(P(i, j), P(i + 1, j), P(i + 1, j + 1));
+-                tri(P(i, j), P(i + 1, j + 1), P(i, j + 1));
++                P(i, j); P(i + 1, j); P(i + 1, j + 1);
++                P(i, j); P(i + 1, j + 1); P(i, j + 1);
+             }
+         }
+ 
+         // walls: along the boundary, normal outward
+         for (let i = 0; i < nx - 1; i++) {                 // south (j = 0), normal -y
+-            tri(B(i, 0), B(i + 1, 0), P(i + 1, 0));
+-            tri(B(i, 0), P(i + 1, 0), P(i, 0));
++            B(i, 0); B(i + 1, 0); P(i + 1, 0);
++            B(i, 0); P(i + 1, 0); P(i, 0);
+         }
+-        for (let i = 0; i < nx - 1; i++) {                 // north (j = ny-1), normal +y
+-            const j = ny - 1;
+-            tri(B(i + 1, j), B(i, j), P(i, j));
+-            tri(B(i + 1, j), P(i, j), P(i + 1, j));
++        for (let i = 0, j = ny - 1; i < nx - 1; i++) {     // north (j = ny-1), normal +y
++            B(i + 1, j); B(i, j); P(i, j);
++            B(i + 1, j); P(i, j); P(i + 1, j);
+         }
+         for (let j = 0; j < ny - 1; j++) {                 // west (i = 0), normal -x
+-            tri(B(0, j + 1), B(0, j), P(0, j));
+-            tri(B(0, j + 1), P(0, j), P(0, j + 1));
++            B(0, j + 1); B(0, j); P(0, j);
++            B(0, j + 1); P(0, j); P(0, j + 1);
+         }
+-        for (let j = 0; j < ny - 1; j++) {                 // east (i = nx-1), normal +x
+-            const i = nx - 1;
+-            tri(B(i, j), B(i, j + 1), P(i, j + 1));
+-            tri(B(i, j), P(i, j + 1), P(i, j));
++        for (let j = 0, i = nx - 1; j < ny - 1; j++) {     // east (i = nx-1), normal +x
++            B(i, j); B(i, j + 1); P(i, j + 1);
++            B(i, j); P(i, j + 1); P(i, j);
+         }
+ 
+         // base: fan from its centre to every boundary vertex (normal down)
+-        const centre = [(nx - 1) * step / 2, (ny - 1) * step / 2, 0];
++        const cx = (nx - 1) * step / 2, cy = (ny - 1) * step / 2;
+         const ring = [];
+-        for (let i = 0; i < nx - 1; i++) ring.push(B(i, 0));
+-        for (let j = 0; j < ny - 1; j++) ring.push(B(nx - 1, j));
+-        for (let i = nx - 1; i > 0; i--) ring.push(B(i, ny - 1));
+-        for (let j = ny - 1; j > 0; j--) ring.push(B(0, j));
+-        for (let r = 0; r < ring.length; r++) tri(centre, ring[(r + 1) % ring.length], ring[r]);
++        for (let i = 0; i < nx - 1; i++) ring.push([i, 0]);
++        for (let j = 0; j < ny - 1; j++) ring.push([nx - 1, j]);
++        for (let i = nx - 1; i > 0; i--) ring.push([i, ny - 1]);
++        for (let j = ny - 1; j > 0; j--) ring.push([0, j]);
++        for (let r = 0; r < ring.length; r++) {
++            const a = ring[(r + 1) % ring.length], b = ring[r];
++            v(cx, cy, 0); B(a[0], a[1]); B(b[0], b[1]);
++        }
++
++        return tris;
++    }
++
++    /*
++     * swissBUILDINGS3D triangles (LV95, metres) -> print triangles (mm), as
++     * they are: clipped to the print area, ground vertices sunk into the
++     * terrain so no gap opens on slopes, cuts at the area edge capped.
++     * g: E0, N0, E1, N1 (extent of the terrain solid), lo (height at the
++     * top of the base), base, mm, exaggeration, groundAt(e, n).
++     */
++    const GROUND_TOL = 0.75;   // m: vertices this close to the terrain are footings
++    const SINK = 1.5;          // m: how deep footings go into the terrain
++
++    function buildingTriangles(T, shift, g) {
++        const out = [];
++        const zmin = g.base * 0.5;
++
++        const lerp = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
++        const planes = [
++            [p => p[0] >= g.E0, (a, b) => lerp(a, b, (g.E0 - a[0]) / (b[0] - a[0]))],
++            [p => p[0] <= g.E1, (a, b) => lerp(a, b, (g.E1 - a[0]) / (b[0] - a[0]))],
++            [p => p[1] >= g.N0, (a, b) => lerp(a, b, (g.N0 - a[1]) / (b[1] - a[1]))],
++            [p => p[1] <= g.N1, (a, b) => lerp(a, b, (g.N1 - a[1]) / (b[1] - a[1]))]
++        ];
++        const clip = (poly, keep, cut) => {
++            const res = [];
++            for (let k = 0; k < poly.length; k++) {
++                const a = poly[k], b = poly[(k + 1) % poly.length];
++                const ina = keep(a), inb = keep(b);
++                if (ina) res.push(a);
++                if (ina !== inb) res.push(cut(a, b));
++            }
++            return res;
++        };
++
++        const toPrint = ([e, n, z]) => {
++            let h = z + shift;
++            const ground = g.groundAt(e, n);
++            if (ground === ground && h <= ground + GROUND_TOL) h = ground - SINK;
++            return [(e - g.E0) * g.mm, (n - g.N0) * g.mm, Math.max(zmin, g.base + (h - g.lo) * g.exaggeration * g.mm)];
++        };
++
++        let top = 0;
++        for (let t = 0; t + 8 < T.length; t += 9) {
++            let poly = [[T[t], T[t + 1], T[t + 2]], [T[t + 3], T[t + 4], T[t + 5]], [T[t + 6], T[t + 7], T[t + 8]]];
++
++            if (!poly.every(p => p[0] >= g.E0 && p[0] <= g.E1 && p[1] >= g.N0 && p[1] <= g.N1)) {
++                for (const [keep, cut] of planes) { poly = clip(poly, keep, cut); if (poly.length < 3) break; }
++                if (poly.length < 3) continue;
++            }
++
++            const P = poly.map(toPrint);
++            for (let k = 1; k + 1 < P.length; k++) {
++                out.push(...P[0], ...P[k], ...P[k + 1]);
++                top = Math.max(top, P[0][2], P[k][2], P[k + 1][2]);
++            }
++        }
++
++        capCuts(out, [(g.E1 - g.E0) * g.mm, (g.N1 - g.N0) * g.mm]);
++        return { triangles: new Float32Array(out), top };
++    }
++
++    /*
++     * Buildings cut by the print-area edge are open there. Find the open
++     * edges lying in one of the four edge planes, chain them into loops and
++     * close each loop with a flat cap (ear clipping), facing outward.
++     */
++    function capCuts(out, [X, Y]) {
++        const eps = 1e-4, q = v => Math.round(v * 1e4);
++        const pts = new Map(), edges = new Map();
++
++        const vid = (x, y, z) => { const k = `${q(x)},${q(y)},${q(z)}`; if (!pts.has(k)) pts.set(k, [x, y, z]); return k; };
++        for (let t = 0; t < out.length; t += 9) {
++            const ids = [vid(out[t], out[t + 1], out[t + 2]), vid(out[t + 3], out[t + 4], out[t + 5]), vid(out[t + 6], out[t + 7], out[t + 8])];
++            for (let k = 0; k < 3; k++) {
++                const a = ids[k], b = ids[(k + 1) % 3], rev = `${b}|${a}`;
++                if (edges.has(rev)) edges.delete(rev); else edges.set(`${a}|${b}`, [a, b]);
++            }
++        }
++
++        const planes = [
++            { on: p => Math.abs(p[0]) < eps, uv: p => [p[1], p[2]], n: [-1, 0, 0] },
++            { on: p => Math.abs(p[0] - X) < eps, uv: p => [p[1], p[2]], n: [1, 0, 0] },
++            { on: p => Math.abs(p[1]) < eps, uv: p => [p[0], p[2]], n: [0, -1, 0] },
++            { on: p => Math.abs(p[1] - Y) < eps, uv: p => [p[0], p[2]], n: [0, 1, 0] }
++        ];
++
++        for (const plane of planes) {
++            // open edges in this plane; the cap runs along them in reverse
++            const next = new Map();
++            for (const [a, b] of edges.values()) {
++                if (plane.on(pts.get(a)) && plane.on(pts.get(b))) next.set(b, a);
++            }
++
++            while (next.size) {
++                const start = next.keys().next().value;
++                const loop = [];
++                let cur = start;
++                while (next.has(cur) && loop.length < 100000) {
++                    loop.push(cur);
++                    const nxt = next.get(cur);
++                    next.delete(cur);
++                    cur = nxt;
++                }
++                if (cur !== start || loop.length < 3) continue;     // not a closed loop: leave it
++
++                const P3 = loop.map(k => pts.get(k));
++                for (const [a, b, c] of earClip(P3.map(plane.uv))) {
++                    const A = P3[a];
++                    let B = P3[b], C = P3[c];
++                    const ux = B[0] - A[0], uy = B[1] - A[1], uz = B[2] - A[2];
++                    const vx = C[0] - A[0], vy = C[1] - A[1], vz = C[2] - A[2];
++                    const dot = (uy * vz - uz * vy) * plane.n[0] + (uz * vx - ux * vz) * plane.n[1] + (ux * vy - uy * vx) * plane.n[2];
++                    if (dot < 0) [B, C] = [C, B];
++                    out.push(...A, ...B, ...C);
++                }
++            }
++        }
++    }
+ 
+-        return new Float32Array(tris);
++    /* Ear clipping of a simple polygon (2D); returns index triples. */
++    function earClip(poly) {
++        const n = poly.length;
++        let area = 0;
++        for (let i = 0, j = n - 1; i < n; j = i++) area += (poly[j][0] - poly[i][0]) * (poly[j][1] + poly[i][1]);
++        const idx = [...Array(n).keys()];
++        if (area < 0) idx.reverse();                              // make it counter-clockwise
++
++        const EPS = 1e-9;
++        const cross = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
++        // strictly inside: points on an edge (straight runs of the outline) do not block an ear
++        const inTri = (p, a, b, c) => cross(a, b, p) > EPS && cross(b, c, p) > EPS && cross(c, a, p) > EPS;
++        const tris = [];
++
++        for (let guard = 0; idx.length > 3 && guard < n * n; guard++) {
++            let clipped = false;
++            for (let k = 0; k < idx.length; k++) {
++                const ia = idx[(k + idx.length - 1) % idx.length], ib = idx[k], ic = idx[(k + 1) % idx.length];
++                const a = poly[ia], b = poly[ib], c = poly[ic];
++                if (cross(a, b, c) <= EPS) continue;              // reflex or straight: not an ear tip
++                if (idx.some(i => i !== ia && i !== ib && i !== ic && inTri(poly[i], a, b, c))) continue;
++                tris.push([ia, ib, ic]);
++                idx.splice(k, 1);
++                clipped = true;
++                break;
++            }
++            if (!clipped) break;
++        }
++        if (idx.length === 3 && Math.abs(cross(poly[idx[0]], poly[idx[1]], poly[idx[2]])) > EPS) tris.push(idx);
++
++        // vertices on straight runs end up on a triangle edge instead of a
++        // corner: split that triangle so the cap meets the walls edge to edge
++        const used = new Set(tris.flat());
++        for (let v = 0; v < n; v++) {
++            if (used.has(v)) continue;
++            const p = poly[v];
++            for (let t = 0; t < tris.length; t++) {
++                const T = tris[t];
++                let done = false;
++                for (let k = 0; k < 3; k++) {
++                    const a = poly[T[k]], b = poly[T[(k + 1) % 3]];
++                    const len2 = (b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2;
++                    const along = ((p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1])) / len2;
++                    if (along <= 0 || along >= 1 || Math.abs(cross(a, b, p)) > 1e-6 * Math.sqrt(len2)) continue;
++                    const r = T[(k + 2) % 3];
++                    tris.splice(t, 1, [T[k], v, r], [v, T[(k + 1) % 3], r]);
++                    done = true;
++                    break;
++                }
++                if (done) break;
++            }
++        }
++        return tris;
+     }
+ 
+     /*
+@@ -89,7 +283,8 @@
+         if (!negative) {
+             return {
+                 triangles: solid(nx, ny, step, (i, j) => base + (z[j * nx + i] - lo) * exaggeration * mm),
+-                size: [(nx - 1) * step, (ny - 1) * step, base + relief]
++                size: [(nx - 1) * step, (ny - 1) * step, base + relief],
++                lo, mm
+             };
+         }
+ 
+@@ -108,6 +303,237 @@
+         return { triangles: solid(NX, NY, step, top), size: [(NX - 1) * step, (NY - 1) * step, rimTop] };
+     }
+ 
++
++    /* ============================================================
++       Exact booleans (manifold-3d, WebAssembly, loaded on demand)
++       ============================================================ */
++
++    // pinned; ES module that fetches manifold.wasm from the same folder
++    const MANIFOLD_URL = "https://cdn.jsdelivr.net/npm/manifold-3d@3.5.4/manifold.js";
++    let manifoldPromise = null;
++
++    function loadManifold() {
++        if (!manifoldPromise) {
++            manifoldPromise = (async () => {
++                const module = await import(window.SWISS_MANIFOLD_URL || MANIFOLD_URL);
++                const wasm = await module.default();
++                wasm.setup();
++                return wasm;
++            })().catch(error => { manifoldPromise = null; throw error; });
++        }
++        return manifoldPromise;
++    }
++
++    /* Height-field solid as an indexed mesh (shared vertices) for manifold. */
++    function solidIndexed(nx, ny, step, H) {
++        const n = nx * ny;
++        const vert = new Float32Array((2 * n + 1) * 3);
++        for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
++            const k = j * nx + i;
++            vert.set([i * step, j * step, H[k]], k * 3);              // top
++            vert.set([i * step, j * step, 0], (n + k) * 3);           // bottom
++        }
++        const C = 2 * n;
++        vert.set([(nx - 1) * step / 2, (ny - 1) * step / 2, 0], C * 3);
++
++        const tri = [];
++        const P = (i, j) => j * nx + i, Bt = (i, j) => n + j * nx + i;
++        for (let j = 0; j < ny - 1; j++) for (let i = 0; i < nx - 1; i++) {
++            tri.push(P(i, j), P(i + 1, j), P(i + 1, j + 1), P(i, j), P(i + 1, j + 1), P(i, j + 1));
++        }
++        for (let i = 0; i < nx - 1; i++) tri.push(Bt(i, 0), Bt(i + 1, 0), P(i + 1, 0), Bt(i, 0), P(i + 1, 0), P(i, 0));
++        for (let i = 0, j = ny - 1; i < nx - 1; i++) tri.push(Bt(i + 1, j), Bt(i, j), P(i, j), Bt(i + 1, j), P(i, j), P(i + 1, j));
++        for (let j = 0; j < ny - 1; j++) tri.push(Bt(0, j + 1), Bt(0, j), P(0, j), Bt(0, j + 1), P(0, j), P(0, j + 1));
++        for (let j = 0, i = nx - 1; j < ny - 1; j++) tri.push(Bt(i, j), Bt(i, j + 1), P(i, j + 1), Bt(i, j), P(i, j + 1), P(i, j));
++
++        const ring = [];
++        for (let i = 0; i < nx - 1; i++) ring.push(Bt(i, 0));
++        for (let j = 0; j < ny - 1; j++) ring.push(Bt(nx - 1, j));
++        for (let i = nx - 1; i > 0; i--) ring.push(Bt(i, ny - 1));
++        for (let j = ny - 1; j > 0; j--) ring.push(Bt(0, j));
++        for (let r = 0; r < ring.length; r++) tri.push(C, ring[(r + 1) % ring.length], ring[r]);
++
++        return { vert, tri: Uint32Array.from(tri) };
++    }
++
++    /*
++     * Triangle soup -> one indexed mesh per building. Vertices are welded by
++     * position; faces are grouped across edges that join exactly two faces,
++     * so row houses sharing a wall stay separate solids.
++     */
++    function splitShells(T) {
++        const q = v => Math.round(v * 1e4);
++        const ids = new Map(), verts = [];
++        const vid = (x, y, z) => {
++            const k = `${q(x)},${q(y)},${q(z)}`;
++            let id = ids.get(k);
++            if (id === undefined) { id = verts.length / 3; ids.set(k, id); verts.push(x, y, z); }
++            return id;
++        };
++
++        const faces = [];
++        for (let t = 0; t + 8 < T.length; t += 9) {
++            const f = [vid(T[t], T[t + 1], T[t + 2]), vid(T[t + 3], T[t + 4], T[t + 5]), vid(T[t + 6], T[t + 7], T[t + 8])];
++            if (f[0] !== f[1] && f[1] !== f[2] && f[0] !== f[2]) faces.push(f);
++        }
++
++        const edgeFaces = new Map();
++        faces.forEach((f, fi) => {
++            for (let k = 0; k < 3; k++) {
++                const a = f[k], b = f[(k + 1) % 3], key = a < b ? `${a}|${b}` : `${b}|${a}`;
++                (edgeFaces.get(key) || edgeFaces.set(key, []).get(key)).push(fi);
++            }
++        });
++
++        const parent = faces.map((_, i) => i);
++        const find = i => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
++        for (const list of edgeFaces.values()) {
++            if (list.length === 2) parent[find(list[0])] = find(list[1]);
++        }
++
++        const groups = new Map();
++        faces.forEach((f, fi) => { const r = find(fi); (groups.get(r) || groups.set(r, []).get(r)).push(f); });
++
++        return [...groups.values()].map(group => {
++            const local = new Map(), vert = [], tri = [];
++            for (const f of group) for (const v of f) {
++                let id = local.get(v);
++                if (id === undefined) { id = vert.length / 3; local.set(v, id); vert.push(verts[v * 3], verts[v * 3 + 1], verts[v * 3 + 2]); }
++                tri.push(id);
++            }
++            return { vert: Float32Array.from(vert), tri: Uint32Array.from(tri) };
++        });
++    }
++
++    /* Indexed mesh -> Manifold, or null if it is not a closed solid. */
++    function toManifold(wasm, { vert, tri }) {
++        try {
++            const mesh = new wasm.Mesh({ numProp: 3, vertProperties: vert, triVerts: tri });
++            mesh.merge();
++            const m = new wasm.Manifold(mesh);
++            if (m.status && m.status() !== "NoError" && m.status() !== 0) { m.delete?.(); return null; }
++            if (m.isEmpty()) { m.delete?.(); return null; }
++            return m;
++        } catch (error) {
++            return null;
++        }
++    }
++
++    function soupOf({ vert, tri }) {
++        const out = new Float32Array(tri.length * 3);
++        for (let i = 0; i < tri.length; i++) out.set(vert.subarray(tri[i] * 3, tri[i] * 3 + 3), i * 3);
++        return out;
++    }
++
++    function manifoldTriangles(m) {
++        const mesh = m.getMesh();
++        const P = mesh.vertProperties, np = mesh.numProp, V = mesh.triVerts;
++        const out = new Float32Array(V.length * 3);
++        for (let i = 0; i < V.length; i++) {
++            out[i * 3] = P[V[i] * np]; out[i * 3 + 1] = P[V[i] * np + 1]; out[i * 3 + 2] = P[V[i] * np + 2];
++        }
++        return out;
++    }
++
++    function concat(arrays) {
++        const out = new Float32Array(arrays.reduce((s, a) => s + a.length, 0));
++        let o = 0;
++        for (const a of arrays) { out.set(a, o); o += a.length; }
++        return out;
++    }
++
++    /*
++     * The print model as manifolds: terrain solid (heights H, base lowered by
++     * `extra` mm below 0) and each building that is a closed solid. Buildings
++     * that are not are returned as `open` (triangle soups).
++     */
++    function modelManifolds(wasm, nx, ny, step, H, buildingTris, extra = 0) {
++        const lifted = extra ? H.map(h => h + extra) : H;
++        let terrain = toManifold(wasm, solidIndexed(nx, ny, step, lifted));
++        if (!terrain) throw new Error("terrain solid is not closed");
++        if (extra) { const t = terrain.translate([0, 0, -extra]); terrain.delete?.(); terrain = t; }
++
++        const solids = [], open = [];
++        for (const shell of buildingTris ? splitShells(buildingTris) : []) {
++            const m = toManifold(wasm, shell);
++            if (m) solids.push(m); else open.push(soupOf(shell));
++        }
++        return { terrain, solids, open };
++    }
++
++    /*
++     * The exact print model: positive = terrain ∪ buildings as one solid;
++     * negative = rim block minus the model turned upside down (mirrored
++     * north-south, as the cast comes out of the mould).
++     * z: terrain heights (LV95 m) at nodes E0 + i*cell, N0 + j*cell.
++     */
++    function exactModel(wasm, { nx, ny, cell, z, E0, N0, buildings, shift = 0, groundAt, scale, exaggeration = 1, base = 5, negative = false, rim = 4 }) {
++        const mm = 1000 / scale, step = cell * mm;
++        const X = (nx - 1) * step, Y = (ny - 1) * step;
++        let lo = Infinity;
++        for (const v of z) if (v < lo) lo = v;
++
++        const g = { E0, N0, E1: E0 + (nx - 1) * cell, N1: N0 + (ny - 1) * cell, lo, mm, base, exaggeration, groundAt };
++        const bt = buildingTriangles(buildings, shift, g);
++        const heights = zz => Float32Array.from(zz, v => base + (v - lo) * exaggeration * mm);
++        const maxOf = H => H.reduce((m, v) => (v > m ? v : m), -Infinity);
++        const free = list => list.forEach(m => m?.delete?.());
++
++        if (!negative) {
++            const H = heights(z);
++            const { terrain, solids, open } = modelManifolds(wasm, nx, ny, step, H, bt.triangles);
++            const all = wasm.Manifold.union([terrain, ...solids]);
++            const triangles = concat([manifoldTriangles(all), ...open]);
++            free([terrain, ...solids, all]);
++            return { triangles, size: [X, Y, Math.max(maxOf(H), bt.top)], solids: solids.length, open: open.length };
++        }
++
++        // buildings that are not closed solids cannot be subtracted:
++        // rasterise those finely into the terrain heights instead
++        const shells = splitShells(bt.triangles);
++        const closed = [], open = [];
++        for (const shell of shells) {
++            const m = toManifold(wasm, shell);
++            if (m) { closed.push(soupOf(shell)); m.delete?.(); } else open.push(soupOf(shell));
++        }
++        const zz = Float32Array.from(z);
++        if (open.length && window.swissSurfaces?.rasteriseTriangles) {
++            const back = new Float64Array(open.reduce((s, a) => s + a.length, 0));
++            let o = 0;
++            for (const a of open) for (let i = 0; i < a.length; i += 3) {
++                back[o++] = a[i] / mm + E0; back[o++] = a[i + 1] / mm + N0;
++                back[o++] = lo + (a[i + 2] - base) / (exaggeration * mm);
++            }
++            const fine = Math.min(0.25, cell);
++            const grid = { minE: E0 - cell / 2, minN: N0 - cell / 2, cell: fine, nx: Math.ceil(nx * cell / fine), ny: Math.ceil(ny * cell / fine) };
++            window.swissSurfaces.rasteriseTriangles(back, grid);
++            for (let gj = 0; gj < grid.ny; gj++) for (let gi = 0; gi < grid.nx; gi++) {
++                const h = grid.z[gj * grid.nx + gi];
++                if (!(h === h)) continue;
++                const i = Math.min(nx - 1, Math.floor(gi * fine / cell)), j = Math.min(ny - 1, Math.floor(gj * fine / cell));
++                if (h > zz[j * nx + i]) zz[j * nx + i] = h;
++            }
++        }
++
++        const H = heights(zz);
++        const EXTRA = 10;                                       // mm: the model sticks out of the block
++        const { terrain, solids } = modelManifolds(wasm, nx, ny, step, H, closed.length ? concat(closed) : null, EXTRA);
++        const model = wasm.Manifold.union([terrain, ...solids]);
++
++        const topMax = Math.max(maxOf(H), bt.top);
++        const K = base + topMax;                                // highest point -> floor of `base` mm
++        const rimTop = topMax + 3;
++        const block = wasm.Manifold.cube([X + 2 * rim, Y + 2 * rim, rimTop]);
++        // (x, y, z) -> (x + rim, Y - y + rim, K - z): upside down and mirrored north-south
++        const turned = model.rotate([180, 0, 0]);
++        const placed = turned.translate([rim, Y + rim, K]);
++        const mould = block.subtract(placed);
++        const triangles = manifoldTriangles(mould);
++        free([terrain, ...solids, model, block, turned, placed, mould]);
++
++        return { triangles, size: [X + 2 * rim, Y + 2 * rim, rimTop], solids: solids.length, open: open.length };
++    }
++
+     /* ============================================================
+        Binary STL
+        ============================================================ */
+@@ -213,17 +639,45 @@
+         }
+     }
+ 
++    /*
++     * Terrain for the frame across tile borders: swissALTI3D at 2 m for the
++     * whole print area, loaded in the background (km tiles are cached).
++     * Returns the sampler once ready, else null and redraws when it is.
++     */
++    let frameTerrain = { key: "", sampler: null, loading: false };
++
++    function frameTerrainFor(b) {
++        const key = [b.minE, b.minN, b.maxE, b.maxN].map(Math.round).join(",");
++        if (frameTerrain.key === key) return frameTerrain.sampler;
++        frameTerrain = { key, sampler: null, loading: true };
++        if (typeof swissLoadAltiArea !== "function") return null;
++
++        swissLoadAltiArea(b, 2)
++            .then(sampler => {
++                if (frameTerrain.key !== key) return;            // the area moved meanwhile
++                frameTerrain.sampler = sampler;
++                drawOutline();
++            })
++            .catch(error => console.warn("[print] frame terrain:", error))
++            .finally(() => { if (frameTerrain.key === key) frameTerrain.loading = false; });
++        return null;
++    }
++
+     /* Frame in the 3D view. */
+     function drawOutline() {
+         if (outline) { outline.parent?.remove(outline); outline.geometry.dispose(); outline.material.dispose(); outline = null; }
+         if (!el("print-show")?.checked || !viewer?.scene?.scene || !Number.isFinite(area.cE)) return;
+ 
+         const b = bounds();
++        const frameTerrain = frameTerrainFor(b);
+         const height = (e, n) => {
+             const z = window.swissSurfaces?.terrainAt(e, n);
+             if (z === z && z !== undefined) return z;
+             const a = typeof swissAltiAt === "function" ? swissAltiAt(e, n) : NaN;
+             if (a === a) return a;
++            // outside the loaded tile: swissALTI3D 2 m of the neighbouring tiles
++            const f = frameTerrain?.at(e, n);
++            if (f === f && f !== undefined) return f;
+             try { return viewer.scene.view.getPivot().z; } catch (error) { return 0; }
+         };
+ 
+@@ -258,7 +712,8 @@
+         const b = bounds();
+         const tiles = (Math.floor((b.maxE - 1e-6) / 1000) - Math.floor(b.minE / 1000) + 1) * (Math.floor((b.maxN - 1e-6) / 1000) - Math.floor(b.minN / 1000) + 1);
+         box.textContent = `Print size: ${Math.round(area.w * 1000 / scale)} × ${Math.round(area.h * 1000 / scale)} mm ` +
+-            `(${Math.round(area.w)} × ${Math.round(area.h)} m at 1:${scale.toLocaleString()}), covers ${tiles} km tile${tiles > 1 ? "s" : ""}.`;
++            `(${Math.round(area.w)} × ${Math.round(area.h)} m at 1:${scale.toLocaleString()}), covers ${tiles} km tile${tiles > 1 ? "s" : ""}. ` +
++            (() => { try { return `Terrain ${terrainCell(settings(), area.w, area.h)} m.`; } catch (error) { return `${error.message}.`; } })();
+     }
+ 
+     function update() {
+@@ -276,10 +731,34 @@
+             scale: Number(el("print-scale")?.value || 2000),
+             exaggeration: Number(el("print-exag")?.value || 1),
+             base: Number(el("print-base")?.value || 5),
+-            maxCells: Number(el("print-detail")?.value || 500)
++            detail: el("print-detail")?.value || "auto"
+         };
+     }
+ 
++    const AUTO_MAX_TRIS = 6e6;     // ~300 MB STL
++    const FULL_MAX_TRIS = 16e6;    // ~800 MB STL: beyond that browsers give up
++
++    /*
++     * Terrain grid spacing in metres. auto: about 0.2 mm on the print (one
++     * nozzle line), never finer than swissALTI3D's 0.5 m; full: 0.5 m.
++     */
++    function terrainCell(o, w, h) {
++        const tris = cell => 2 * (w / cell) * (h / cell);
++        if (o.detail === "full") {
++            if (tris(0.5) > FULL_MAX_TRIS) {
++                throw new Error(`full resolution would need ${(tris(0.5) / 1e6).toFixed(0)} M triangles – make the area smaller (max. about ${Math.floor(Math.sqrt(FULL_MAX_TRIS / 2) * 0.5)} m square) or use Auto`);
++            }
++            return 0.5;
++        }
++        if (o.detail === "auto") {
++            let cell = Math.max(0.5, o.scale * 0.0002);
++            cell = Math.max(cell, Math.sqrt(2 * w * h / AUTO_MAX_TRIS));
++            return cell <= 0.5 ? 0.5 : Math.ceil(cell * 4) / 4;
++        }
++        return Math.max(0.5, Math.max(w, h) / Number(o.detail || 500));
++    }
++
++
+     let busy = false;
+ 
+     async function exportPrint(withBuildings, negative) {
+@@ -292,43 +771,90 @@
+         const b = bounds();
+ 
+         try {
+-            const cell = Math.max(0.5, Math.max(area.w, area.h) / o.maxCells);
++            const cell = terrainCell(o, area.w, area.h);
+             const gsd = cell < 1.5 ? 0.5 : 2;
+ 
+             const terrain = await swissLoadAltiArea(b, gsd, text => setStatus(text));
+             if (terrain.missing === terrain.tiles) throw new Error("no swissALTI3D terrain for this area");
+ 
++            // grid nodes at cell centres (at 0.5 m: exactly the swissALTI3D pixels)
++            const E0 = b.minE + cell / 2, N0 = b.minN + cell / 2;
+             const nx = Math.max(2, Math.floor(area.w / cell)), ny = Math.max(2, Math.floor(area.h / cell));
++            setStatus(`Building terrain (${nx} × ${ny} at ${cell} m)…`);
++            await new Promise(r => setTimeout(r, 0));
++
+             const z = new Float32Array(nx * ny);
+             for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+-                z[j * nx + i] = terrain.at(b.minE + (i + 0.5) * cell, b.minN + (j + 0.5) * cell);
++                z[j * nx + i] = terrain.at(E0 + i * cell, N0 + j * cell);
+             }
+             window.swissSurfaces.fillGaps(z, nx, ny);
+ 
+-            let buildingNote = "";
++            let B = null, shift = 0, buildingNote = "", wasm = null;
+             if (withBuildings) {
+-                const B = await window.swissBuildings3D.loadBuildings({
++                B = await window.swissBuildings3D.loadBuildings({
+                     area: b, terrainAt: (e, n) => terrain.at(e, n), onProgress: text => setStatus(text)
+                 });
+-
+                 // LiDAR-checked offset from the surfaces, if available
+-                const shift = window.swissSurfaces?.current()?.check?.shift || 0;
+-
+-                // rasterise finely (max 1 m), then the highest value per print cell
+-                const fine = Math.min(1, cell);
+-                const grid = { minE: b.minE, minN: b.minN, cell: fine, nx: Math.ceil(area.w / fine), ny: Math.ceil(area.h / fine) };
+-                window.swissSurfaces.rasteriseTriangles(B.triangles, grid);
+-
+-                for (let gj = 0; gj < grid.ny; gj++) for (let gi = 0; gi < grid.nx; gi++) {
+-                    const h = grid.z[gj * grid.nx + gi];
+-                    if (!(h === h)) continue;
+-                    const i = Math.min(nx - 1, Math.floor(gi * fine / cell)), j = Math.min(ny - 1, Math.floor(gj * fine / cell));
+-                    if (h + shift > z[j * nx + i]) z[j * nx + i] = h + shift;
++                shift = window.swissSurfaces?.current()?.check?.shift || 0;
++
++                setStatus("Loading the geometry library…");
++                try { wasm = await loadManifold(); } catch (error) { console.warn("[print] manifold-3d not available:", error); }
++            }
++
++            setStatus("Building the model…");
++            await new Promise(r => setTimeout(r, 0));
++
++            let result = null;
++            const groundAt = (e, n) => terrain.at(e, n);
++
++            if (withBuildings && wasm) {
++                // exact: original building faces, joined with the terrain by a boolean union / subtraction
++                try {
++                    const r = exactModel(wasm, {
++                        nx, ny, cell, z, E0, N0, buildings: B.triangles, shift, groundAt,
++                        scale: o.scale, exaggeration: o.exaggeration, base: o.base, negative
++                    });
++                    result = r;
++                    buildingNote = `, ${r.solids.toLocaleString()} buildings with their original faces` +
++                        (r.open ? `, ${r.open} not closed in the source (${negative ? "rasterised at 0.25 m" : "added as separate shells"})` : "");
++                } catch (error) {
++                    console.warn("[print] exact model failed, falling back:", error);
++                    buildingNote = ` (exact geometry failed: ${error.message})`;
++                }
++            }
++
++            if (!result) {
++                if (withBuildings && negative) {
++                    // fallback: a mould from one height raster, buildings at 0.25 m
++                    const fine = Math.min(0.25, cell);
++                    const grid = { minE: b.minE, minN: b.minN, cell: fine, nx: Math.ceil(area.w / fine), ny: Math.ceil(area.h / fine) };
++                    window.swissSurfaces.rasteriseTriangles(B.triangles, grid);
++                    for (let gj = 0; gj < grid.ny; gj++) for (let gi = 0; gi < grid.nx; gi++) {
++                        const h = grid.z[gj * grid.nx + gi];
++                        if (!(h === h)) continue;
++                        const i = Math.min(nx - 1, Math.floor(gi * fine / cell)), j = Math.min(ny - 1, Math.floor(gj * fine / cell));
++                        if (h + shift > z[j * nx + i]) z[j * nx + i] = h + shift;
++                    }
++                    buildingNote += wasm ? "" : " (geometry library not available: mould with buildings rasterised at 0.25 m)";
++                }
++
++                // terrain only: the height field IS the exact swissALTI3D surface
++                result = printSolid({ nx, ny, cell, z }, { ...o, negative });
++
++                if (withBuildings && !negative) {
++                    const bt = buildingTriangles(B.triangles, shift, {
++                        E0, N0, E1: E0 + (nx - 1) * cell, N1: N0 + (ny - 1) * cell,
++                        lo: result.lo, mm: result.mm, base: o.base, exaggeration: o.exaggeration, groundAt
++                    });
++                    result.triangles = concat([result.triangles, bt.triangles]);
++                    result.size[2] = Math.max(result.size[2], bt.top);
++                    buildingNote += `, ${(bt.triangles.length / 9).toLocaleString()} original building faces as separate shells`;
+                 }
+-                buildingNote = `, ${(B.triangles.length / 9).toLocaleString()} building faces`;
+             }
+ 
+-            const result = printSolid({ nx, ny, cell, z }, { ...o, negative });
++            setStatus("Writing STL…");
++            await new Promise(r => setTimeout(r, 0));
++
+             const label = `${withBuildings ? "terrain+buildings" : "terrain"}_${negative ? "negative-mould" : "positive"}_1-${o.scale}` +
+                 (o.exaggeration !== 1 ? `_x${o.exaggeration}` : "");
+ 
+@@ -343,7 +869,7 @@
+             window.usageCounter?.hit("downloads");
+             setStatus(
+                 `STL saved: ${result.size.map(v => Math.round(v)).join(" × ")} mm, ` +
+-                `${(result.triangles.length / 9).toLocaleString()} triangles, ${terrain.tiles} terrain tile(s)${buildingNote}` +
++                `${(result.triangles.length / 9).toLocaleString()} triangles, terrain ${cell} m from ${terrain.tiles} tile(s)${buildingNote}` +
+                 (terrain.missing ? ` – ${terrain.missing} tile(s) without terrain` : "") +
+                 (negative ? " (mould: mirrored, pour and turn over)." : ".")
+             );
+@@ -390,5 +916,5 @@
+         el("surf-build")?.addEventListener("click", () => setTimeout(() => { if (!Number.isFinite(area.cE)) defaultArea(); syncInputs(); update(); }, 1500));
+     });
+ 
+-    window.swissPrint = { printSolid, solid, stl, area };
++    window.swissPrint = { printSolid, solid, stl, area, buildingTriangles, terrainCell, earClip, loadManifold, exactModel, splitShells, solidIndexed, manifoldTriangles };
+ })();
+diff --git a/style.css b/style.css
+index 31befe6..4c66ed2 100644
+--- a/style.css
++++ b/style.css
+@@ -498,3 +498,12 @@ output { float: right; color: #c4c4c4; font-variant-numeric: tabular-nums; }
+ @media (prefers-reduced-motion: reduce) {
+     * { transition: none !important; }
+ }
++
++/* Parcels */
++#parcels-results { margin: 6px 0 8px; max-height: 160px; overflow-y: auto; }
++#parcels-results:empty { display: none; }
++#parcels-list { max-height: 200px; overflow-y: auto; margin-bottom: 10px; border-top: 1px solid var(--line); }
++#parcels-list:empty { display: none; }
++.parcels-row { display: flex; align-items: baseline; gap: 8px; margin: 0; padding: 5px 2px; border-bottom: 1px solid var(--line); font-size: 12px; cursor: pointer; }
++.parcels-row:hover { background: var(--field); }
++.parcels-row span { overflow-wrap: anywhere; }

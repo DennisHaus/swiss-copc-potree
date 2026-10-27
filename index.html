@@ -146,6 +146,50 @@
             </div>
         </details>
 
+        <details class="fold">
+            <summary>Own model</summary>
+            <div class="fold-body">
+                <div class="ctrl">
+                    <label for="design-file">Model or terrain (STL, OBJ, GeoTIFF, ASC)</label>
+                    <input id="design-file" type="file" accept=".stl,.obj,.tif,.tiff,.asc">
+                </div>
+                <div class="ctrl">
+                    <label for="design-mode">The model</label>
+                    <select id="design-mode">
+                        <option value="replace" selected>replaces the terrain where it lies (re-grading, new ground)</option>
+                        <option value="add">is placed on top of the terrain (walls, buildings, dams)</option>
+                    </select>
+                    <label><input id="design-use" type="checkbox" checked> Use in the water analysis</label>
+                    <label><input id="design-show" type="checkbox" checked> Show in 3D</label>
+                </div>
+                <div class="ctrl">
+                    <label>Local coordinates only: origin (LV95 is detected automatically)</label>
+                    <div class="ctrl two">
+                        <input id="design-origin-e" type="number" placeholder="E, e.g. 2600000" step="any">
+                        <input id="design-origin-n" type="number" placeholder="N, e.g. 1200000" step="any">
+                    </div>
+                    <div class="ctrl two">
+                        <input id="design-origin-h" type="number" placeholder="base height (m)" step="any">
+                        <select id="design-unit">
+                            <option value="1" selected>metres</option>
+                            <option value="0.01">centimetres</option>
+                            <option value="0.001">millimetres</option>
+                        </select>
+                    </div>
+                    <label><input id="design-yup" type="checkbox"> File is Y-up (local coordinates)</label>
+                </div>
+                <div class="ctrl">
+                    <button id="design-remove" type="button" disabled>Remove model</button>
+                </div>
+                <div id="design-info" class="section-info">
+                    Analyse a design: import the planned terrain or buildings, then run the water analysis
+                    (area “Own model”). Files exported here with a local origin are placed automatically.
+                    STL stores 32-bit numbers (about 25 cm steps at LV95 size): export STL with a local origin,
+                    or use OBJ / GeoTIFF.
+                </div>
+            </div>
+        </details>
+
     </aside>
 
     <!-- Right dock: tile, display, appearance, sections, export -->
@@ -361,19 +405,23 @@
                 <div class="ctrl">
                     <label for="hydro-area">Area</label>
                     <select id="hydro-area">
-                        <option value="auto" selected>Print area, else tile, else map view</option>
+                        <option value="auto" selected>Own model, else print area, else tile, else map view</option>
+                        <option value="model">Own model + margin</option>
                         <option value="tile">Selected tile</option>
                         <option value="print">Print area</option>
-                        <option value="view">Map view</option>
+                        <option value="view">Map view (zoom the small map out for up to 10 × 10 km)</option>
                     </select>
                 </div>
                 <div class="ctrl">
                     <label for="hydro-res">Resolution</label>
                     <select id="hydro-res">
-                        <option value="auto" selected>Auto (0.5 m small areas, 1 m up to ~2 km², else 2 m)</option>
+                        <option value="auto" selected>Auto (0.5 m small · 1 m to 3 × 3 km · 2–5 m to 10 × 10 km)</option>
                         <option value="0.5">0.5 m (swissALTI3D native)</option>
                         <option value="1">1 m</option>
                         <option value="2">2 m</option>
+                        <option value="3">3 m</option>
+                        <option value="5">5 m</option>
+                        <option value="10">10 m</option>
                     </select>
                 </div>
                 <div class="ctrl">
@@ -426,19 +474,64 @@
                     </div>
                 </div>
                 <div class="ctrl two">
+                    <div>
+                        <label for="hydro-rain">Rain scenario (mm)</label>
+                        <input id="hydro-rain" type="number" min="0" step="5" value="50">
+                    </div>
+                    <div>
+                        <label for="hydro-coef">Runoff coefficient</label>
+                        <select id="hydro-coef">
+                            <option value="0.2">0.2 (meadow, forest)</option>
+                            <option value="0.5" selected>0.5 (mixed)</option>
+                            <option value="0.8">0.8 (dense settlement)</option>
+                            <option value="1">1.0 (sealed, worst case)</option>
+                        </select>
+                    </div>
+                </div>
+                <div id="hydro-ponds"></div>
+                <div class="ctrl">
+                    <label for="hydro-pond-fill">Pond volumes (3D view and export)</label>
+                    <select id="hydro-pond-fill">
+                        <option value="capacity" selected>Full to the spill point (capacity)</option>
+                        <option value="scenario">Filled by the rain scenario</option>
+                    </select>
+                    <button id="hydro-ponds-stl" type="button" disabled>Ponds STL</button>
+                    <button id="hydro-ponds-obj" type="button" disabled>Ponds OBJ</button>
+                    <button id="hydro-ponds-csv" type="button" disabled>Ponds CSV</button>
+                </div>
+                <div class="ctrl two">
                     <button id="hydro-path" type="button" disabled>Drop of water…</button>
                     <button id="hydro-catchment" type="button" disabled>Catchment…</button>
                 </div>
                 <div class="ctrl">
                     <button id="hydro-clear-picks" type="button" disabled>Clear paths and catchments</button>
                 </div>
+                <div class="ctrl two">
+                    <div>
+                        <label for="hydro-3d-mode">3D viewer</label>
+                        <select id="hydro-3d-mode">
+                            <option value="terrain" selected>On the terrain</option>
+                            <option value="top">Always on top</option>
+                            <option value="off">Hidden</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="hydro-3d-opacity">Map opacity</label>
+                        <select id="hydro-3d-opacity">
+                            <option value="0.5">50 %</option>
+                            <option value="0.65">65 %</option>
+                            <option value="0.8" selected>80 %</option>
+                            <option value="1">100 %</option>
+                        </select>
+                    </div>
+                </div>
                 <div class="ctrl">
-                    <label><input id="hydro-show-map" type="checkbox" checked> Show on map</label>
-                    <label><input id="hydro-show-3d" type="checkbox" checked> Show in 3D (on the terrain)</label>
+                    <label><input id="hydro-show-map" type="checkbox"> Also show on the small map</label>
                 </div>
                 <div class="ctrl">
                     <label><input id="hydro-dxf-3d" type="checkbox" checked> DXF on the terrain (3D polylines)</label>
-                    <label><input id="hydro-dxf-local" type="checkbox"> DXF with local origin (for Rhino)</label>
+                    <label><input id="hydro-dxf-volumes" type="checkbox" checked> DXF with pond volumes (3D faces)</label>
+                    <label><input id="hydro-dxf-local" type="checkbox"> Local origin for DXF / STL / OBJ (for Rhino)</label>
                 </div>
                 <div class="ctrl">
                     <button id="hydro-dxf" type="button" disabled>DXF</button>
@@ -467,6 +560,11 @@
                     <select id="surf-buildings">
                         <option value="sb3d" selected>swissBUILDINGS3D (clean roofs and walls)</option>
                         <option value="lidar">From the LiDAR points</option>
+                    </select>
+                    <label for="surf-lod" class="control-label">Building detail (swissBUILDINGS3D)</label>
+                    <select id="surf-lod">
+                        <option value="lod2" selected>LOD2 as published (with roof overhangs)</option>
+                        <option value="flush">LOD2 without roof overhangs</option>
                     </select>
                     <label><input id="surf-check-lidar" type="checkbox" checked> Check building heights against LiDAR (slower)</label>
                     <label><input id="surf-mark-diff" type="checkbox"> Mark roofs that differ from LiDAR by &gt; 1 m (red)</label>
@@ -519,6 +617,11 @@
                         <option value="500">Medium (500 cells per side)</option>
                         <option value="300">Coarse (300 cells per side)</option>
                     </select>
+                    <label for="print-lod" class="control-label">Building detail</label>
+                    <select id="print-lod">
+                        <option value="flush" selected>LOD2 without roof overhangs (printable)</option>
+                        <option value="lod2">LOD2 as published (overhangs need supports)</option>
+                    </select>
                     <span class="control-label">Print area (LV95, max. 2000 × 2000 m – may cross tile borders)</span>
                     <label>Centre E <input id="print-ce" type="number" step="10"></label>
                     <label>Centre N <input id="print-cn" type="number" step="10"></label>
@@ -541,8 +644,8 @@
                     <button id="print-all-neg" type="button">Negative mould</button>
                     <div class="section-info">
                         Closed solids in millimetres at the chosen scale, loaded for the print area itself:
-                        terrain from swissALTI3D, buildings with their original swissBUILDINGS3D faces, exactly as in
-                        the 3D view – in the positive and in the mould. The mould is mirrored and has a rim: pour into
+                        terrain from swissALTI3D, buildings from swissBUILDINGS3D at the chosen detail (exact roof
+                        shapes, with or without roof overhangs) – in the positive and in the mould. The mould is mirrored and has a rim: pour into
                         it and turn the cast over.
                     </div>
                 </div>
@@ -837,6 +940,7 @@
 <script src="./atmosphere.js"></script>
 <script src="./trees.js"></script>
 <script src="./parcels.js"></script>
+<script src="./design.js"></script>
 <script src="./hydro.js"></script>
 <script src="./buildings3d.js"></script>
 <script src="./surfaces.js"></script>

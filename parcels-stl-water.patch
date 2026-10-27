@@ -1,9 +1,748 @@
+diff --git a/buildings3d.js b/buildings3d.js
+index e240fcd..6b3ec71 100644
+--- a/buildings3d.js
++++ b/buildings3d.js
+@@ -534,6 +534,205 @@
+         return { value, samples: d.length, support: near.length / d.length };
+     }
+ 
++    /* ============================================================
++       Level of detail for surfaces, prints and water (derived)
++       ============================================================
++       swisstopo publishes ONE model (swissBUILDINGS3D, LoD2 with roof
++       overhangs). The simpler variants are derived from it per building
++       with exact mesh booleans (manifold-3d, loaded by print.js):
++
++         lod2        as published (roof overhangs, all roof details)
++         flush       LoD2 without overhangs: the building cut back to its
++                     walls (real roof shapes, nothing sticks out)
++
++       Wall outline: the solid is sliced at several heights between its base
++       and the lowest underside of an overhang (soffit), and the slices are
++       united – also right on slopes. Buildings that are not closed solids
++       in the source stay as published.
++    */
++
++    const LOD_LABELS = {
++        lod2: "LOD2 as published",
++        flush: "LOD2 without roof overhangs"
++    };
++
++    /* triangle soup -> indexed shells, faces joined across edges shared by exactly two faces */
++    function splitShells(T) {
++        const q = v => Math.round(v * 1e4);
++        const ids = new Map(), verts = [];
++        const vid = (x, y, z) => {
++            const k = `${q(x)},${q(y)},${q(z)}`;
++            let id = ids.get(k);
++            if (id === undefined) { id = verts.length / 3; ids.set(k, id); verts.push(x, y, z); }
++            return id;
++        };
++        const faces = [];
++        for (let t = 0; t + 8 < T.length; t += 9) {
++            const f = [vid(T[t], T[t + 1], T[t + 2]), vid(T[t + 3], T[t + 4], T[t + 5]), vid(T[t + 6], T[t + 7], T[t + 8])];
++            if (f[0] !== f[1] && f[1] !== f[2] && f[0] !== f[2]) faces.push(f);
++        }
++        const edgeFaces = new Map();
++        faces.forEach((f, fi) => {
++            for (let k = 0; k < 3; k++) {
++                const a = f[k], b = f[(k + 1) % 3], key = a < b ? `${a}|${b}` : `${b}|${a}`;
++                const l = edgeFaces.get(key);
++                if (l) l.push(fi); else edgeFaces.set(key, [fi]);
++            }
++        });
++        const parent = faces.map((_, i) => i);
++        const find = i => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
++        for (const l of edgeFaces.values()) if (l.length === 2) parent[find(l[0])] = find(l[1]);
++        const groups = new Map();
++        faces.forEach((f, fi) => { const r = find(fi); const g = groups.get(r); if (g) g.push(f); else groups.set(r, [f]); });
++
++        return [...groups.values()].map(group => {
++            const local = new Map(), vert = [], tri = [];
++            const box = [Infinity, Infinity, -Infinity, -Infinity];
++            for (const f of group) for (const v of f) {
++                let id = local.get(v);
++                if (id === undefined) {
++                    id = vert.length / 3; local.set(v, id);
++                    const x = verts[v * 3], y = verts[v * 3 + 1];
++                    vert.push(x, y, verts[v * 3 + 2]);
++                    if (x < box[0]) box[0] = x; if (y < box[1]) box[1] = y; if (x > box[2]) box[2] = x; if (y > box[3]) box[3] = y;
++                }
++                tri.push(id);
++            }
++            return { vert: Float32Array.from(vert), tri: Uint32Array.from(tri), box };
++        });
++    }
++
++    function toManifold(wasm, { vert, tri }) {
++        try {
++            const mesh = new wasm.Mesh({ numProp: 3, vertProperties: vert, triVerts: tri });
++            mesh.merge();
++            const m = new wasm.Manifold(mesh);
++            if (m.isEmpty()) { m.delete?.(); return null; }
++            return m;
++        } catch (error) {
++            return null;
++        }
++    }
++
++    function soupOf(m) {
++        const mesh = m.getMesh(), P = mesh.vertProperties, np = mesh.numProp, V = mesh.triVerts;
++        const out = new Float32Array(V.length * 3);
++        for (let i = 0; i < V.length; i++) { out[i * 3] = P[V[i] * np]; out[i * 3 + 1] = P[V[i] * np + 1]; out[i * 3 + 2] = P[V[i] * np + 2]; }
++        return out;
++    }
++
++    function shellSoup({ vert, tri }) {
++        const out = new Float32Array(tri.length * 3);
++        for (let i = 0; i < tri.length; i++) out.set(vert.subarray(tri[i] * 3, tri[i] * 3 + 3), i * 3);
++        return out;
++    }
++
++    /* shells -> buildings: a shell joins a group whose outline it overlaps by >= half */
++    function groupShells(shells) {
++        const parent = shells.map((_, i) => i);
++        const find = i => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
++        const order = shells.map((s, i) => i).sort((a, b) => shells[a].box[0] - shells[b].box[0]);
++        const area = b => Math.max(1e-6, (b[2] - b[0]) * (b[3] - b[1]));
++        for (let x = 0; x < order.length; x++) {
++            const A = shells[order[x]].box;
++            for (let y = x + 1; y < order.length; y++) {
++                const B = shells[order[y]].box;
++                if (B[0] > A[2]) break;
++                const w = Math.min(A[2], B[2]) - Math.max(A[0], B[0]), h = Math.min(A[3], B[3]) - Math.max(A[1], B[1]);
++                if (w <= 0 || h <= 0) continue;
++                if (w * h >= 0.5 * Math.min(area(A), area(B))) parent[find(order[x])] = find(order[y]);
++            }
++        }
++        const groups = new Map();
++        shells.forEach((s, i) => { const r = find(i); const g = groups.get(r); if (g) g.push(s); else groups.set(r, [s]); });
++        return [...groups.values()];
++    }
++
++    /* lowest underside of an overhang (down-facing face clearly above the base) */
++    function soffitHeight(shells, zMin) {
++        let s = Infinity;
++        for (const { vert: V, tri: T } of shells) {
++            for (let k = 0; k < T.length; k += 3) {
++                const a = T[k] * 3, b = T[k + 1] * 3, c = T[k + 2] * 3;
++                const ux = V[b] - V[a], uy = V[b + 1] - V[a + 1], vx = V[c] - V[a], vy = V[c + 1] - V[a + 1];
++                const nz = ux * vy - uy * vx;
++                const len = Math.hypot(
++                    (V[b + 1] - V[a + 1]) * (V[c + 2] - V[a + 2]) - (V[b + 2] - V[a + 2]) * (V[c + 1] - V[a + 1]),
++                    (V[b + 2] - V[a + 2]) * (V[c] - V[a]) - (V[b] - V[a]) * (V[c + 2] - V[a + 2]), nz) || 1;
++                if (nz / len > -0.5) continue;                                   // not facing down
++                const z = Math.min(V[a + 2], V[b + 2], V[c + 2]);
++                if (z > zMin + 1.0 && z < s) s = z;
++            }
++        }
++        return s;
++    }
++
++    /*
++     * T: LV95 triangles (Float64Array). Returns { triangles, note }.
++     */
++    async function simplifyBuildings(T, lod, onProgress) {
++        if (lod !== "flush" || !T.length) return { triangles: T, note: "" };
++        if (!window.swissPrint?.loadManifold) return { triangles: T, note: "LOD: geometry library not available – as published" };
++        let wasm;
++        try { wasm = await window.swissPrint.loadManifold(); } catch (error) {
++            return { triangles: T, note: `LOD: geometry library could not be loaded – as published` };
++        }
++
++        // local frame (manifold works in 32-bit floats)
++        let oE = Infinity, oN = Infinity, oZ = Infinity;
++        for (let k = 0; k < T.length; k += 3) { if (T[k] < oE) oE = T[k]; if (T[k + 1] < oN) oN = T[k + 1]; if (T[k + 2] < oZ) oZ = T[k + 2]; }
++        const local = new Float32Array(T.length);
++        for (let k = 0; k < T.length; k += 3) { local[k] = T[k] - oE; local[k + 1] = T[k + 1] - oN; local[k + 2] = T[k + 2] - oZ; }
++
++        const groups = groupShells(splitShells(local));
++        const parts = [];
++        let changed = 0, kept = 0, n = 0;
++        const free = list => list.forEach(m => m?.delete?.());
++
++        for (const shells of groups) {
++            if (++n % 200 === 0) { onProgress?.(`Simplifying buildings ${n}/${groups.length}…`); await new Promise(r => setTimeout(r, 0)); }
++            const closed = [], open = [];
++            for (const s of shells) { const m = toManifold(wasm, s); if (m) closed.push(m); else open.push(s); }
++            for (const s of open) parts.push(shellSoup(s));
++            if (!closed.length) { kept++; continue; }
++
++            const M = closed.length === 1 ? closed[0] : wasm.Manifold.union(closed);
++            const box = M.boundingBox(), zMin = box.min[2], zMax = box.max[2];
++            const top = Math.min(soffitHeight(shells, zMin), zMax) - 0.05;
++            const levels = [];
++            for (let z = zMin + 0.5; z < top && levels.length < 10; z += 1.5) levels.push(z);
++            if (!levels.length) levels.push(Math.min(zMin + 0.5, (zMin + zMax) / 2));
++
++            const cuts = levels.map(z => M.slice(z));
++            const fp = cuts.length === 1 ? cuts[0] : wasm.CrossSection.union(cuts);
++            const area = fp.area();
++            if (!(area > 0.5)) {
++                parts.push(soupOf(M)); kept++;
++                free([...cuts, ...(closed.length > 1 ? closed : []), M]);
++                continue;
++            }
++
++            // the building cut back to its walls
++            const prism = fp.extrude(zMax - zMin + 2).translate([0, 0, zMin - 1]);
++            const R = M.intersect(prism);
++            parts.push(soupOf(R));
++            changed++;
++            free([...cuts, ...(cuts.length > 1 ? [fp] : []), ...(closed.length > 1 ? closed : []), M, prism, R]);
++        }
++
++        let total = 0;
++        for (const p of parts) total += p.length;
++        const out = new Float64Array(total);
++        let o = 0;
++        for (const p of parts) for (let k = 0; k < p.length; k += 3) {
++            out[o++] = p[k] + oE; out[o++] = p[k + 1] + oN; out[o++] = p[k + 2] + oZ;
++        }
++        return {
++            triangles: out,
++            note: `${LOD_LABELS[lod]}: ${changed} buildings` + (kept ? `, ${kept} not closed in the source (as published)` : "")
++        };
++    }
++
+     /* ============================================================
+        Public: buildings over an LV95 area
+        ============================================================ */
+@@ -542,7 +741,7 @@
+      * Returns { triangles: Float64Array [E, N, h, ...] in LV95, tiles, failed }.
+      * terrainAt(e, n) aligns the heights (per tile) to the terrain.
+      */
+-    async function loadBuildings({ area, terrainAt, onProgress, tilesetUrl = TILESET }) {
++    async function loadBuildings({ area, terrainAt, onProgress, tilesetUrl = TILESET, lod = "lod2" }) {
+         const box = wgsBox(area);
+         const contents = await collectContents(tilesetUrl, box, (v, f) => onProgress?.(`Finding tiles… ${f}`));
+ 
+@@ -610,12 +809,21 @@
+             throw new Error(`swissBUILDINGS3D tiles could not be read${lastError ? ` (${lastError.message})` : ""}`);
+         }
+ 
+-        return { triangles: Float64Array.from(triangles), tiles: contents.length, failed, offset };
++        let result = Float64Array.from(triangles), lodNote = "";
++        if (lod && lod !== "lod2") {
++            onProgress?.("Simplifying buildings…");
++            const r = await simplifyBuildings(result, lod, onProgress);
++            result = r.triangles; lodNote = r.note;
++        }
++
++        return { triangles: result, tiles: contents.length, failed, offset, lod, lodNote };
+     }
+ 
+     window.swissBuildings3D = {
+         loadBuildings,
++        simplifyBuildings,
++        LOD_LABELS,
+         // for tests
+-        _internal: { heightOffset, geodeticToEcef, ecefToGeodetic, parseB3dm, parseGlb, gltfTriangles, decodeDraco, mul, apply, Y_UP_TO_Z_UP, collectContents }
++        _internal: { splitShells, groupShells, soffitHeight, heightOffset, geodeticToEcef, ecefToGeodetic, parseB3dm, parseGlb, gltfTriangles, decodeDraco, mul, apply, Y_UP_TO_Z_UP, collectContents }
+     };
+ })();
+diff --git a/colorsource.js b/colorsource.js
+index c0ded15..e668492 100644
+--- a/colorsource.js
++++ b/colorsource.js
+@@ -723,20 +723,28 @@ function swissLoadAltiKm(kmE, kmN, gsd) {
+  * Terrain sampler for an LV95 area that may cover several km tiles.
+  * Returns { at(e, n), tiles, missing }.
+  */
+-async function swissLoadAltiArea(area, gsd = 2, onProgress) {
++async function swissLoadAltiArea(area, gsd = 2, onProgress, maxTiles = 9) {
+     const tiles = [];
+     for (let kn = Math.floor(area.minN / 1000); kn <= Math.floor((area.maxN - 1e-6) / 1000); kn++) {
+         for (let ke = Math.floor(area.minE / 1000); ke <= Math.floor((area.maxE - 1e-6) / 1000); ke++) tiles.push([ke, kn]);
+     }
+-    if (tiles.length > 9) throw new Error("area too large (max. 3 × 3 km)");
++    if (tiles.length > maxTiles) {
++        const side = Math.floor(Math.sqrt(maxTiles));
++        throw new Error(`area too large (max. ${side} × ${side} km)`);
++    }
+ 
++    // several tiles at a time (each is a STAC request plus a GeoTIFF)
+     const rasters = new Map();
+-    let missing = 0, done = 0;
+-    for (const [ke, kn] of tiles) {
+-        onProgress?.(`Loading terrain ${++done}/${tiles.length}…`);
+-        const r = await swissLoadAltiKm(ke, kn, gsd);
+-        if (r) rasters.set(`${ke}-${kn}`, r); else missing++;
+-    }
++    let missing = 0, done = 0, next = 0;
++    const worker = async () => {
++        while (next < tiles.length) {
++            const [ke, kn] = tiles[next++];
++            const r = await swissLoadAltiKm(ke, kn, gsd);
++            if (r) rasters.set(`${ke}-${kn}`, r); else missing++;
++            onProgress?.(`Loading terrain ${++done}/${tiles.length}…`);
++        }
++    };
++    await Promise.all(Array.from({ length: Math.min(6, tiles.length) }, worker));
+ 
+     const sample = (r, e, n) => {
+         const fx = (e - r.originE) * r.invRes - 0.5, fy = (r.originN - n) * r.invRes - 0.5;
+diff --git a/design.js b/design.js
+new file mode 100644
+index 0000000..842cefc
+--- /dev/null
++++ b/design.js
+@@ -0,0 +1,449 @@
++/*
++ * Swiss LiDAR Viewer - own model (design intervention)
++ *
++ * Import a model of a planned intervention and use it instead of / on top of
++ * swissALTI3D, e.g. to analyse surface water after a re-grading:
++ *
++ *   meshes   STL (binary or ASCII), OBJ          triangles, top surface used
++ *   terrain  GeoTIFF (LV95), ESRI ASCII grid      heights per cell
++ *
++ * Coordinates: LV95 (E ~2.5 M, N ~1.2 M) are detected automatically, also
++ * when the file is Y-up (OBJ "map Z to Y"). Local coordinates need an origin
++ * E / N, read from file names like "…_origin_2600000_1200000…" (what this
++ * tool's exports with a local origin produce) or typed in. Units m, cm, mm.
++ *
++ * Modes:
++ *   replace  where the model lies, its top surface IS the ground (re-grading,
++ *            excavation, new terrain incl. buildings)
++ *   add      the model is put on top of the terrain (walls, buildings, dams)
++ *
++ * Used by hydro.js (window.swissDesign.apply) and shown in the 3D view.
++ */
++
++(function () {
++    "use strict";
++
++    const el = id => document.getElementById(id);
++    const state = { model: null, group: null, scene: null, mapLayer: null };
++
++    function info(text) { if (el("design-info")) el("design-info").textContent = text; }
++
++    /* ============================================================
++       PARSERS -> { tris: Float64Array (x,y,z × 3 per triangle) } or
++                  { grid: { x0, yTop, res, w, h, z: Float32Array (row 0 = north) } }
++       ============================================================ */
++
++    function parseStl(buf) {
++        const dv = new DataView(buf);
++        if (buf.byteLength >= 84) {
++            const n = dv.getUint32(80, true);
++            if (84 + n * 50 === buf.byteLength) {
++                const t = new Float64Array(n * 9);
++                for (let i = 0; i < n; i++) for (let k = 0; k < 9; k++) t[i * 9 + k] = dv.getFloat32(84 + i * 50 + 12 + k * 4, true);
++                return { tris: t };
++            }
++        }
++        const text = new TextDecoder().decode(buf);
++        const v = [];
++        const re = /vertex\s+([-+\d.eE]+)\s+([-+\d.eE]+)\s+([-+\d.eE]+)/g;
++        let m;
++        while ((m = re.exec(text))) v.push(+m[1], +m[2], +m[3]);
++        if (!v.length || v.length % 9) throw new Error("Not a readable STL file.");
++        return { tris: Float64Array.from(v) };
++    }
++
++    function parseObj(text) {
++        const V = [], T = [];
++        for (const line of text.split(/\r?\n/)) {
++            if (line.startsWith("v ")) {
++                const p = line.trim().split(/\s+/);
++                V.push(+p[1], +p[2], +p[3]);
++            } else if (line.startsWith("f ")) {
++                const idx = line.trim().split(/\s+/).slice(1).map(s => {
++                    const i = parseInt(s, 10);
++                    return i < 0 ? V.length / 3 + i : i - 1;
++                });
++                for (let k = 1; k + 1 < idx.length; k++) {
++                    for (const i of [idx[0], idx[k], idx[k + 1]]) T.push(V[i * 3], V[i * 3 + 1], V[i * 3 + 2]);
++                }
++            }
++        }
++        if (!T.length) throw new Error("No faces in the OBJ file.");
++        return { tris: Float64Array.from(T) };
++    }
++
++    function parseAsc(text) {
++        const lines = text.split(/\r?\n/);
++        const head = {};
++        let k = 0;
++        for (; k < lines.length; k++) {
++            const m = lines[k].trim().match(/^([a-zA-Z_]+)\s+([-+\d.eE]+)$/);
++            if (!m) break;
++            head[m[1].toLowerCase()] = +m[2];
++        }
++        const w = head.ncols, h = head.nrows, res = head.cellsize;
++        if (!w || !h || !res) throw new Error("Not an ESRI ASCII grid.");
++        const nodata = head.nodata_value ?? -9999;
++        const z = new Float32Array(w * h);
++        const vals = lines.slice(k).join(" ").trim().split(/\s+/);
++        for (let i = 0; i < w * h; i++) { const v = +vals[i]; z[i] = v === nodata || !(v === v) ? NaN : v; }
++        const x0 = head.xllcorner ?? (head.xllcenter - res / 2);
++        const y0 = head.yllcorner ?? (head.yllcenter - res / 2);
++        return { grid: { x0, yTop: y0 + h * res, res, w, h, z } };
++    }
++
++    async function parseTiff(buf) {
++        if (typeof GeoTIFF === "undefined") throw new Error("geotiff.js is not loaded.");
++        const tiff = await GeoTIFF.fromArrayBuffer(buf);
++        const image = await tiff.getImage(0);
++        const [x0, , , yTop] = image.getBoundingBox();
++        const res = image.getResolution()[0];
++        const w = image.getWidth(), h = image.getHeight();
++        const r = await image.readRasters({ samples: [0], interleave: true });
++        const nodata = image.getGDALNoData();
++        const z = new Float32Array(w * h);
++        for (let i = 0; i < z.length; i++) { const v = r[i]; z[i] = (nodata !== null && v === nodata) || v < -1000 ? NaN : v; }
++        return { grid: { x0, yTop, res: Math.abs(res), w, h, z } };
++    }
++
++    /* ============================================================
++       PLACEMENT (units, axes, origin) -> LV95
++       ============================================================ */
++
++    const inLV95 = (e, n) => e > 2.4e6 && e < 2.9e6 && n > 1.0e6 && n < 1.4e6;
++
++    function originFromName(name) {
++        const m = name.match(/origin[_-]?(\d{6,7}(?:\.\d+)?)[_-](\d{6,7}(?:\.\d+)?)/i);
++        return m ? [+m[1], +m[2]] : null;
++    }
++
++    function place(raw, opts) {
++        if (raw.grid) {
++            const G = raw.grid, f = opts.unit;
++            let x0 = G.x0 * f, yTop = G.yTop * f;
++            if (!inLV95(x0, yTop)) { x0 += opts.originE; yTop += opts.originN; }
++            if (!inLV95(x0, yTop)) throw new Error("The grid is not in LV95 and no origin was given.");
++            return { kind: "grid", grid: { ...G, x0, yTop, res: G.res * f }, note: "terrain grid" };
++        }
++
++        const T = raw.tris, n = T.length / 3, f = opts.unit;
++        const out = new Float64Array(T.length);
++        // which axis is north / up: try Z-up, then Y-up (+/-)
++        const sample = Math.min(n, 2000);
++        const test = map => {
++            let ok = 0;
++            for (let i = 0; i < sample; i++) {
++                const k = Math.floor(i * n / sample) * 3;
++                const [e, nn] = map(T[k] * f, T[k + 1] * f, T[k + 2] * f);
++                if (inLV95(e, nn)) ok++;
++            }
++            return ok / sample;
++        };
++        const variants = [
++            ["LV95, Z up", (x, y, z) => [x, y, z]],
++            ["LV95, Y up", (x, y, z) => [x, -z, y]],
++            ["LV95, Y up", (x, y, z) => [x, z, y]]
++        ];
++        let map = null, note = "";
++        for (const [label, fn] of variants) if (test(fn) > 0.9) { map = fn; note = label; break; }
++        if (!map) {
++            if (!(opts.originE > 0 && opts.originN > 0)) {
++                throw new Error("Local coordinates: enter the origin E / N (or name the file …_origin_E_N…).");
++            }
++            const yUp = opts.yUp;
++            map = (x, y, z) => yUp ? [x + opts.originE, -z + opts.originN, y + opts.height] : [x + opts.originE, y + opts.originN, z + opts.height];
++            note = `local, origin ${opts.originE} / ${opts.originN}${yUp ? ", Y up" : ""}`;
++        }
++        for (let i = 0; i < n; i++) {
++            const p = map(T[i * 3] * f, T[i * 3 + 1] * f, T[i * 3 + 2] * f);
++            out[i * 3] = p[0]; out[i * 3 + 1] = p[1]; out[i * 3 + 2] = p[2];
++        }
++        return { kind: "mesh", tris: out, note };
++    }
++
++    function bboxOf(m) {
++        if (m.kind === "grid") {
++            const G = m.grid;
++            let zMin = Infinity, zMax = -Infinity;
++            for (const v of G.z) if (v === v) { if (v < zMin) zMin = v; if (v > zMax) zMax = v; }
++            return { minE: G.x0, maxE: G.x0 + G.w * G.res, minN: G.yTop - G.h * G.res, maxN: G.yTop, zMin, zMax };
++        }
++        const b = { minE: Infinity, maxE: -Infinity, minN: Infinity, maxN: -Infinity, zMin: Infinity, zMax: -Infinity };
++        const T = m.tris;
++        for (let k = 0; k < T.length; k += 3) {
++            if (T[k] < b.minE) b.minE = T[k]; if (T[k] > b.maxE) b.maxE = T[k];
++            if (T[k + 1] < b.minN) b.minN = T[k + 1]; if (T[k + 1] > b.maxN) b.maxN = T[k + 1];
++            if (T[k + 2] < b.zMin) b.zMin = T[k + 2]; if (T[k + 2] > b.zMax) b.zMax = T[k + 2];
++        }
++        return b;
++    }
++
++    /* ============================================================
++       APPLY to an analysis grid (hydro.js)
++       ============================================================ */
++
++    /* top surface of triangles per cell (max z), cells centred at E0 + i*cell */
++    function rasterise(T, g) {
++        const out = new Float32Array(g.nx * g.ny).fill(NaN);
++        const x0 = g.E0 - g.cell / 2, y0 = g.N0 - g.cell / 2;
++        for (let t = 0; t + 8 < T.length; t += 9) {
++            const ax = T[t], ay = T[t + 1], az = T[t + 2], bx = T[t + 3], by = T[t + 4], bz = T[t + 5], cx = T[t + 6], cy = T[t + 7], cz = T[t + 8];
++            const det = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
++            if (Math.abs(det) < 1e-9) continue;                 // vertical: seen edge-on from above
++            const i0 = Math.max(0, Math.floor((Math.min(ax, bx, cx) - x0) / g.cell));
++            const i1 = Math.min(g.nx - 1, Math.floor((Math.max(ax, bx, cx) - x0) / g.cell));
++            const j0 = Math.max(0, Math.floor((Math.min(ay, by, cy) - y0) / g.cell));
++            const j1 = Math.min(g.ny - 1, Math.floor((Math.max(ay, by, cy) - y0) / g.cell));
++            for (let j = j0; j <= j1; j++) {
++                const py = g.N0 + j * g.cell;
++                for (let i = i0; i <= i1; i++) {
++                    const px = g.E0 + i * g.cell;
++                    const l1 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / det;
++                    const l2 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / det;
++                    const l3 = 1 - l1 - l2;
++                    if (l1 < -1e-9 || l2 < -1e-9 || l3 < -1e-9) continue;
++                    const z = l1 * az + l2 * bz + l3 * cz, k = j * g.nx + i;
++                    if (!(out[k] >= z)) out[k] = z;
++                }
++            }
++        }
++        return out;
++    }
++
++    function sampleGrid(G, e, n) {
++        const fx = (e - G.x0) / G.res - 0.5, fy = (G.yTop - n) / G.res - 0.5;
++        if (fx < -0.5 || fy < -0.5 || fx > G.w - 0.5 || fy > G.h - 0.5) return NaN;
++        const i = Math.max(0, Math.min(G.w - 2, Math.floor(fx))), j = Math.max(0, Math.min(G.h - 2, Math.floor(fy)));
++        const u = Math.max(0, Math.min(1, fx - i)), v = Math.max(0, Math.min(1, fy - j));
++        const Z = G.z, k = j * G.w + i;
++        const a = Z[k], b = Z[k + 1], c = Z[k + G.w], d = Z[k + G.w + 1];
++        if (a === a && b === b && c === c && d === d) return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
++        const near = Z[Math.round(fy) * G.w + Math.round(fx)];
++        return near === near ? near : NaN;
++    }
++
++    /*
++     * g: { E0, N0, cell, nx, ny, z (analysis), building (flags), bare (shown terrain) }
++     * replace: model top = ground (z and bare), building flag cleared
++     * add:     z = max(z, model), raised cells flagged like buildings
++     */
++    async function apply(g) {
++        const m = state.model;
++        const mode = el("design-mode")?.value || "replace";
++        let top;
++        if (m.kind === "mesh") top = rasterise(m.tris, g);
++        else {
++            top = new Float32Array(g.nx * g.ny);
++            for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) top[j * g.nx + i] = sampleGrid(m.grid, g.E0 + i * g.cell, g.N0 + j * g.cell);
++        }
++        let cells = 0;
++        for (let k = 0; k < top.length; k++) {
++            const t = top[k];
++            if (!(t === t)) continue;
++            cells++;
++            if (mode === "add") {
++                if (t > g.z[k]) { if (t > g.bare[k] + 0.3) g.building[k] = 1; g.z[k] = t; }
++            } else {
++                g.z[k] = t; g.bare[k] = t; g.building[k] = 0;
++            }
++        }
++        return { cells, mode, name: m.name };
++    }
++
++    /* ============================================================
++       3D VIEW AND MAP
++       ============================================================ */
++
++    function worldOffset() {
++        try {
++            const box = currentPointCloud?.boundingBox?.clone();
++            const ext = currentTile && typeof swissTileExtentLV95 === "function" ? swissTileExtentLV95(0) : null;
++            if (!box || !ext) return [0, 0];
++            if (currentPointCloud.matrixWorld && !currentPointCloud.isLaz) box.applyMatrix4(currentPointCloud.matrixWorld);
++            const dx = box.min.x - ext.minE, dy = box.min.y - ext.minN;
++            if (Math.abs(dx) > 100000 || Math.abs(dy) > 100000) return [dx, dy];
++        } catch (error) { /* LV95 */ }
++        return [0, 0];
++    }
++
++    function clear3d() {
++        if (!state.group) return;
++        state.group.parent?.remove(state.group);
++        state.group.traverse(o => { o.geometry?.dispose?.(); o.material?.dispose?.(); });
++        state.group = null;
++    }
++
++    function draw3d() {
++        clear3d();
++        const m = state.model;
++        if (!m || !el("design-show")?.checked || typeof viewer === "undefined" || !viewer?.scene || typeof THREE === "undefined") return;
++        if (!state.scene) {
++            state.scene = new THREE.Scene();
++            state.scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8478, 0.85));
++            const sun = new THREE.DirectionalLight(0xffffff, 0.55);
++            sun.position.set(0.4, -0.6, 1);
++            state.scene.add(sun);
++            if (window.swissOverlayScene) window.swissOverlayScene(state.scene, 10);
++            else viewer.scene.scene.add(state.scene);
++        }
++        const b = m.bbox, [dx, dy] = worldOffset();
++        const o = [b.minE, b.minN];
++        let pos, index = null;
++        if (m.kind === "mesh") {
++            pos = new Float32Array(m.tris.length);
++            for (let k = 0; k < m.tris.length; k += 3) { pos[k] = m.tris[k] - o[0]; pos[k + 1] = m.tris[k + 1] - o[1]; pos[k + 2] = m.tris[k + 2]; }
++        } else {
++            const G = m.grid, step = Math.max(1, Math.ceil(Math.max(G.w, G.h) / 600));
++            const cx = Math.ceil(G.w / step), cy = Math.ceil(G.h / step);
++            pos = new Float32Array((cx + 1) * (cy + 1) * 3);
++            const ok = new Uint8Array((cx + 1) * (cy + 1));
++            for (let q = 0; q <= cy; q++) for (let p = 0; p <= cx; p++) {
++                const e = G.x0 + Math.min(G.w, p * step) * G.res, n = G.yTop - Math.min(G.h, q * step) * G.res;
++                const z = sampleGrid(G, e, n), v = q * (cx + 1) + p;
++                pos.set([e - o[0], n - o[1], z === z ? z : 0], v * 3);
++                ok[v] = z === z ? 1 : 0;
++            }
++            index = [];
++            for (let q = 0; q < cy; q++) for (let p = 0; p < cx; p++) {
++                const v = q * (cx + 1) + p, a = v, bb = v + 1, c = v + cx + 2, d = v + cx + 1;
++                if (ok[a] && ok[bb] && ok[c] && ok[d]) index.push(a, c, bb, a, d, c);
++            }
++        }
++        const geo = new THREE.BufferGeometry();
++        (geo.setAttribute || geo.addAttribute).call(geo, "position", new THREE.BufferAttribute(pos, 3));
++        if (index) geo.setIndex(index);
++        geo.computeVertexNormals();
++        const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: 0xd9d4ca, side: THREE.DoubleSide }));
++        const group = new THREE.Group();
++        group.name = "swiss-design";
++        group.position.set(o[0] + dx, o[1] + dy, 0);
++        group.add(mesh);
++        state.scene.add(group);
++        state.group = group;
++        window.ATMO?.invalidate?.();
++    }
++
++    function drawMap() {
++        if (typeof map === "undefined" || !map || typeof L === "undefined") return;
++        if (state.mapLayer) { map.removeLayer(state.mapLayer); state.mapLayer = null; }
++        const m = state.model;
++        if (!m) return;
++        const b = m.bbox;
++        const ll = [[b.minE, b.minN], [b.maxE, b.minN], [b.maxE, b.maxN], [b.minE, b.maxN]]
++            .map(p => { const [lon, lat] = proj4("EPSG:2056", "EPSG:4326", p); return [lat, lon]; });
++        state.mapLayer = L.polygon(ll, { color: "#e76f51", weight: 2, fillOpacity: 0.08, dashArray: "4 3" })
++            .bindTooltip(`Own model: ${m.name}`, { sticky: true }).addTo(map);
++    }
++
++    /* ============================================================
++       UI
++       ============================================================ */
++
++    async function load(file) {
++        try {
++            info(`Reading ${file.name}…`);
++            const name = file.name, ext = name.split(".").pop().toLowerCase();
++            const buf = await file.arrayBuffer();
++            let raw;
++            if (ext === "stl") raw = parseStl(buf);
++            else if (ext === "obj") raw = parseObj(new TextDecoder().decode(buf));
++            else if (ext === "asc") raw = parseAsc(new TextDecoder().decode(buf));
++            else if (ext === "tif" || ext === "tiff") raw = await parseTiff(buf);
++            else throw new Error("Use STL, OBJ, GeoTIFF or ESRI ASCII grid (.asc).");
++
++            const fromName = originFromName(name);
++            if (fromName && !Number(el("design-origin-e")?.value)) {
++                el("design-origin-e").value = fromName[0];
++                el("design-origin-n").value = fromName[1];
++            }
++            const m = place(raw, {
++                unit: Number(el("design-unit")?.value || 1),
++                originE: Number(el("design-origin-e")?.value || 0),
++                originN: Number(el("design-origin-n")?.value || 0),
++                height: Number(el("design-origin-h")?.value || 0),
++                yUp: !!el("design-yup")?.checked
++            });
++            m.name = name;
++            m.raw = raw;
++            m.bbox = bboxOf(m);
++            state.model = m;
++            const b = m.bbox;
++            const size = `${Math.round(b.maxE - b.minE)} × ${Math.round(b.maxN - b.minN)} m, heights ${b.zMin.toFixed(1)} – ${b.zMax.toFixed(1)} m`;
++            info(`${name}: ${m.kind === "mesh" ? (m.tris.length / 9).toLocaleString("de-CH") + " triangles" : m.grid.w + " × " + m.grid.h + " cells"}, ` +
++                `${size} (${m.note}). The water analysis now uses it – area “Own model” or Auto.`);
++            if (b.zMax < 200 && m.kind === "mesh") info(el("design-info").textContent + " Note: heights look local (< 200 m) – set the base height.");
++            drawMap();
++            draw3d();
++            if (typeof map !== "undefined" && map) {
++                const c = proj4("EPSG:2056", "EPSG:4326", [(b.minE + b.maxE) / 2, (b.minN + b.maxN) / 2]);
++                map.setView([c[1], c[0]], Math.max(map.getZoom(), 15));
++            }
++            updateButtons();
++        } catch (error) {
++            console.error("[design]", error);
++            info(error.message);
++        }
++    }
++
++    function reapply() {
++        // placement options changed: place the raw model again
++        const m = state.model;
++        if (!m?.raw) return;
++        try {
++            const again = place(m.raw, {
++                unit: Number(el("design-unit")?.value || 1),
++                originE: Number(el("design-origin-e")?.value || 0),
++                originN: Number(el("design-origin-n")?.value || 0),
++                height: Number(el("design-origin-h")?.value || 0),
++                yUp: !!el("design-yup")?.checked
++            });
++            Object.assign(m, again, { name: m.name, raw: m.raw });
++            m.bbox = bboxOf(m);
++            drawMap();
++            draw3d();
++            info(`${m.name}: placed again (${m.note}).`);
++        } catch (error) {
++            info(error.message);
++        }
++    }
++
++    function remove() {
++        state.model = null;
++        clear3d();
++        drawMap();
++        if (el("design-file")) el("design-file").value = "";
++        info("No own model.");
++        updateButtons();
++    }
++
++    function updateButtons() {
++        if (el("design-remove")) el("design-remove").disabled = !state.model;
++    }
++
++    function init() {
++        el("design-file")?.addEventListener("change", e => { const f = e.target.files?.[0]; if (f) load(f); });
++        el("design-remove")?.addEventListener("click", remove);
++        el("design-show")?.addEventListener("change", draw3d);
++        for (const id of ["design-unit", "design-origin-e", "design-origin-n", "design-origin-h", "design-yup"]) {
++            el(id)?.addEventListener("change", reapply);
++        }
++        // follow the point cloud (its offset decides where the model goes)
++        let seen = null;
++        setInterval(() => {
++            const cloud = typeof currentPointCloud !== "undefined" ? currentPointCloud : null;
++            if (cloud !== seen) { seen = cloud; if (state.model) draw3d(); }
++        }, 1500);
++        updateButtons();
++    }
++
++    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
++    else init();
++
++    window.swissDesign = {
++        active: () => !!state.model && el("design-use")?.checked !== false,
++        bbox: () => state.model?.bbox || null,
++        apply,
++        model: () => state.model,
++        _test: { parseStl, parseObj, parseAsc, place, bboxOf, rasterise, originFromName, load }
++    };
++})();
 diff --git a/hydro.js b/hydro.js
 new file mode 100644
-index 0000000..12ee5d5
+index 0000000..fe0c97d
 --- /dev/null
 +++ b/hydro.js
-@@ -0,0 +1,1173 @@
+@@ -0,0 +1,1800 @@
 +/*
 + * Swiss LiDAR Viewer - surface water (Oberflächenabfluss)
 + *
@@ -43,13 +782,17 @@ index 0000000..12ee5d5
 +        const DJ = [0, 1, 1, 1, 0, -1, -1, -1];
 +        const DIST = [1, Math.SQRT2, 1, Math.SQRT2, 1, Math.SQRT2, 1, Math.SQRT2];
 +
-+        /* binary min-heap on (key, value) in typed arrays */
++        /* binary min-heap on (key, value) in typed arrays; grows as needed */
 +        function Heap(capacity) {
-+            const keys = new Float64Array(capacity), vals = new Int32Array(capacity);
++            let keys = new Float64Array(capacity), vals = new Int32Array(capacity);
 +            let n = 0;
 +            return {
 +                get size() { return n; },
 +                push(k, v) {
++                    if (n === keys.length) {
++                        const k2 = new Float64Array(n * 2), v2 = new Int32Array(n * 2);
++                        k2.set(keys); v2.set(vals); keys = k2; vals = v2;
++                    }
 +                    let i = n++;
 +                    while (i > 0) {
 +                        const p = (i - 1) >> 1;
@@ -83,7 +826,7 @@ index 0000000..12ee5d5
 +            const filled = new Float64Array(N);
 +            const closed = new Uint8Array(N);
 +            const order = new Int32Array(N);
-+            const heap = Heap(N);
++            const heap = Heap(Math.min(N, 1 << 20));
 +            let count = 0;
 +
 +            const valid = k => z[k] === z[k];
@@ -244,31 +987,43 @@ index 0000000..12ee5d5
 +            return { mask, cells: n };
 +        }
 +
-+        /* Ponding areas: connected cells deeper than minDepth. */
++        /*
++         * Ponds: connected cells (4-neighbours) that the filled surface lies
++         * above, i.e. that hold water up to the spill point. A pond is listed
++         * if it is deeper than minDepth somewhere and holds >= minVolume; its
++         * volume includes the shallow rim. Per pond: bounding box, spill
++         * level, capacity, max depth, area and upstream area (D8 accumulation
++         * where the water leaves it = everything that drains through it).
++         */
 +        function sinks(r, minDepth, minVolume) {
-+            const { nx, ny, cell, depth } = r;
++            const { nx, ny, cell, depth, filled, acc } = r;
 +            const N = nx * ny, label = new Int32Array(N).fill(-1), out = [];
 +            const stack = new Int32Array(N);
++            const a = cell * cell;
 +            for (let s = 0; s < N; s++) {
-+                if (label[s] >= 0 || !(depth[s] >= minDepth)) continue;
++                if (label[s] >= 0 || !(depth[s] > 0)) continue;
 +                const id = out.length;
-+                let top = 0, n = 0, vol = 0, max = 0;
++                let top = 0, n = 0, vol = 0, max = 0, level = -Infinity, up = 0;
++                let i0 = nx, i1 = -1, j0 = ny, j1 = -1;
 +                stack[top++] = s; label[s] = id;
 +                while (top) {
 +                    const c = stack[--top];
-+                    n++; vol += depth[c]; if (depth[c] > max) max = depth[c];
++                    n++; vol += depth[c];
++                    if (depth[c] > max) max = depth[c];
++                    if (filled[c] > level) level = filled[c];
++                    if (acc[c] > up) up = acc[c];
 +                    const ci = c % nx, cj = (c / nx) | 0;
-+                    for (let d = 0; d < 8; d += 2) {                  // 4-neighbours
++                    if (ci < i0) i0 = ci; if (ci > i1) i1 = ci; if (cj < j0) j0 = cj; if (cj > j1) j1 = cj;
++                    for (let d = 0; d < 8; d += 2) {
 +                        const i = ci + DI[d], j = cj + DJ[d];
 +                        if (i < 0 || j < 0 || i >= nx || j >= ny) continue;
 +                        const k = j * nx + i;
-+                        if (label[k] < 0 && depth[k] >= minDepth) { label[k] = id; stack[top++] = k; }
++                        if (label[k] < 0 && depth[k] > 0) { label[k] = id; stack[top++] = k; }
 +                    }
 +                }
-+                out.push({ id, cells: n, area: n * cell * cell, volume: vol * cell * cell, maxDepth: max });
++                out.push({ id, cells: n, area: n * a, volume: vol * a, maxDepth: max, level, upstream: up, i0, i1, j0, j1 });
 +            }
-+            const keep = out.filter(s => s.volume >= minVolume);
-+            return { label, list: keep };
++            return { label, list: out.filter(p => p.maxDepth >= minDepth && p.volume >= minVolume) };
 +        }
 +
 +        /*
@@ -313,6 +1068,24 @@ index 0000000..12ee5d5
 +    }
 +
 +    const CORE = hydroCore();
++
++    /* one render hook for all overlay scenes (water, own model) */
++    function swissOverlayScene(scene, order) {
++        const L = window.swissOverlays || (window.swissOverlays = { list: [], hooked: false });
++        L.list.push({ scene, order });
++        L.list.sort((a, b) => a.order - b.order);
++        if (!L.hooked && typeof viewer !== "undefined" && viewer?.addEventListener) {
++            viewer.addEventListener("render.pass.scene", event => {
++                if (event.renderTarget) return;
++                const r = viewer.renderer, autoClear = r.autoClear, camera = viewer.scene.getActiveCamera();
++                r.autoClear = false;
++                for (const it of L.list) if (it.scene.children.length) r.render(it.scene, camera);
++                r.autoClear = autoClear;
++            });
++            L.hooked = true;
++        }
++    }
++    window.swissOverlayScene = swissOverlayScene;
 +
 +    /* Analysis in a Web Worker (falls back to the main thread). */
 +    function analyseAsync(z, nx, ny, cell) {
@@ -403,7 +1176,9 @@ index 0000000..12ee5d5
 +
 +    const BAFU_LAYER = "ch.bafu.gefaehrdungskarte-oberflaechenabfluss";
 +    const WMS_URL = "https://wms.geo.admin.ch/";
-+    const MAX_CELLS = 4.5e6;
++    const MAX_CELLS = 12e6;          // ~100 km² at 3 m; memory in the worker ~1.2 GB
++    const MAX_TILES = 121;           // 10 × 10 km, not aligned to the km grid
++    const DETAIL_TILES = 9;          // up to 3 × 3 km: 0.5 m terrain and buildings
 +
 +    const state = {
 +        grid: null,          // { E0, N0, cell, nx, ny, z (analysis), terrain (bare), building (Uint8) }
@@ -415,7 +1190,12 @@ index 0000000..12ee5d5
 +        group3d: null,
 +        bafuImage: null,
 +        busy: false,
-+        pick: null
++        pick: null,
++        scene3d: null,
++        hooked: false,
++        carrier: null,
++        offset: null,
++        cloudSeen: null
 +    };
 +
 +    const el = id => document.getElementById(id);
@@ -435,6 +1215,12 @@ index 0000000..12ee5d5
 +
 +    function chosenArea() {
 +        const which = opt("hydro-area", "auto");
++        const model = window.swissDesign?.bbox?.();
++        if (which === "model" || (which === "auto" && model && window.swissDesign?.active())) {
++            if (!model) throw new Error("No own model loaded (left panel “Own model”).");
++            const m = Number(opt("hydro-model-margin", 200));
++            return { minE: model.minE - m, maxE: model.maxE + m, minN: model.minN - m, maxN: model.maxN + m, label: "own model + " + m + " m" };
++        }
 +        const printArea = window.swissPrint?.area;
 +        const hasPrint = printArea && printArea.cE === printArea.cE;
 +        if ((which === "print" || which === "auto") && hasPrint) {
@@ -453,23 +1239,35 @@ index 0000000..12ee5d5
 +        };
 +    }
 +
-+    function chooseCell(w, h) {
++    function kmTiles(b) {
++        return (Math.floor((b.maxE - 1e-6) / 1000) - Math.floor(b.minE / 1000) + 1) *
++               (Math.floor((b.maxN - 1e-6) / 1000) - Math.floor(b.minN / 1000) + 1);
++    }
++
++    /* Finest grid that fits: 0.5 m small areas, 1 m up to 3 × 3 km, then 2 – 5 m. */
++    function chooseCell(b) {
++        const w = b.maxE - b.minE, h = b.maxN - b.minN, tiles = kmTiles(b);
++        const fits = c => (w / c) * (h / c) <= MAX_CELLS && (c >= 2 || tiles <= DETAIL_TILES);
 +        const v = opt("hydro-res", "auto");
-+        if (v !== "auto") return Number(v);
-+        for (const cell of [0.5, 1, 2]) if ((w / cell) * (h / cell) <= MAX_CELLS && (cell >= 1 || w * h <= 0.4e6)) return cell;
-+        return 2;
++        if (v !== "auto") {
++            const c = Number(v);
++            if (!fits(c)) throw new Error(`${c} m is too fine for this area (${tiles} km tiles) – choose a coarser resolution or Auto.`);
++            return c;
++        }
++        for (const c of [0.5, 1, 2, 3, 4, 5, 10]) if (fits(c) && (c >= 1 || w * h <= 0.4e6)) return c;
++        return 10;
 +    }
 +
 +    async function buildGrid() {
 +        const b = chosenArea();
++        const tiles = kmTiles(b);
++        if (tiles > MAX_TILES) throw new Error(`Area too large (${tiles} km tiles): at most about 10 × 10 km.`);
++        const cell = chooseCell(b);
 +        const w = b.maxE - b.minE, h = b.maxN - b.minN;
-+        if (w * h > 4.2e6) throw new Error(`Area too large (${(w * h / 1e6).toFixed(1)} km²): at most about 2 × 2 km.`);
-+        const cell = chooseCell(w, h);
 +        const nx = Math.floor(w / cell), ny = Math.floor(h / cell);
-+        if (nx * ny > MAX_CELLS) throw new Error(`${cell} m is too fine for this area – choose a coarser resolution.`);
 +
 +        status("Loading swissALTI3D…");
-+        const terrain = await swissLoadAltiArea(b, cell < 2 ? 0.5 : 2, text => status(text));
++        const terrain = await swissLoadAltiArea(b, cell < 2 ? 0.5 : 2, text => status(text), MAX_TILES);
 +        if (terrain.missing === terrain.tiles) throw new Error("No swissALTI3D terrain for this area.");
 +
 +        const E0 = b.minE + cell / 2, N0 = b.minN + cell / 2;
@@ -478,27 +1276,39 @@ index 0000000..12ee5d5
 +
 +        const z = Float32Array.from(bare);
 +        const building = new Uint8Array(nx * ny);
-+        let buildingNote = "";
++        let notes = [];
 +
 +        if (el("hydro-buildings")?.checked && window.swissBuildings3D?.loadBuildings) {
-+            try {
-+                const B = await window.swissBuildings3D.loadBuildings({ area: b, terrainAt: (e, n) => terrain.at(e, n), onProgress: t => status(t) });
-+                const grid = { minE: b.minE, minN: b.minN, cell, nx, ny };
-+                window.swissSurfaces.rasteriseTriangles(B.triangles, grid);
-+                const shift = window.swissSurfaces?.current()?.check?.shift || 0;
-+                let n = 0;
-+                for (let k = 0; k < z.length; k++) {
-+                    const r = grid.z[k] + shift;
-+                    if (r === r && r > z[k] + 0.5) { z[k] = r; building[k] = 1; n++; }
++            if (tiles > DETAIL_TILES) {
++                notes.push("buildings left out (only up to 3 × 3 km)");
++            } else {
++                try {
++                    // without roof overhangs: water runs along the walls, not under the eaves
++                    const B = await window.swissBuildings3D.loadBuildings({ area: b, terrainAt: (e, n) => terrain.at(e, n), onProgress: t => status(t), lod: "flush" });
++                    const grid = { minE: b.minE, minN: b.minN, cell, nx, ny };
++                    window.swissSurfaces.rasteriseTriangles(B.triangles, grid);
++                    const shift = window.swissSurfaces?.current()?.check?.shift || 0;
++                    let n = 0;
++                    for (let k = 0; k < z.length; k++) {
++                        const r = grid.z[k] + shift;
++                        if (r === r && r > z[k] + 0.5) { z[k] = r; building[k] = 1; n++; }
++                    }
++                    notes.push(`${(n * cell * cell).toLocaleString("de-CH")} m² of buildings as obstacles`);
++                } catch (error) {
++                    console.warn("[hydro] buildings:", error);
++                    notes.push("buildings could not be loaded");
 +                }
-+                buildingNote = `, ${(n * cell * cell).toLocaleString("de-CH")} m² of buildings as obstacles`;
-+            } catch (error) {
-+                console.warn("[hydro] buildings:", error);
-+                buildingNote = " (buildings could not be loaded)";
 +            }
 +        }
 +
-+        return { E0, N0, cell, nx, ny, z, terrain: bare, building, area: b, buildingNote };
++        // own model (design intervention): replaces or raises the terrain
++        if (window.swissDesign?.active()) {
++            status("Applying own model…");
++            const r = await window.swissDesign.apply({ E0, N0, cell, nx, ny, z, building, bare });
++            notes.push(`own model “${r.name}” ${r.mode === "add" ? "added" : "replaces the terrain"} on ${fmtArea(r.cells * cell * cell)}`);
++        }
++
++        return { E0, N0, cell, nx, ny, z, terrain: bare, building, area: b, buildingNote: notes.length ? ", " + notes.join(", ") : "" };
 +    }
 +
 +    async function analyse() {
@@ -521,8 +1331,8 @@ index 0000000..12ee5d5
 +            refresh();
 +            const s = ((performance.now() - t0) / 1000).toFixed(1);
 +            info(`${g.area.label}: ${Math.round(g.nx * g.cell)} × ${Math.round(g.ny * g.cell)} m at ${g.cell} m${g.buildingNote}. ` +
-+                `${state.lines.filter(l => l.kind === "flow").length} flow lines, ${state.sinkInfo.count} ponding areas ` +
-+                `(${Math.round(state.sinkInfo.volume).toLocaleString("de-CH")} m³). ${s} s. ` +
++                `${state.lines.filter(l => l.kind === "flow").length} flow lines, ${state.sinkInfo.count} pond${state.sinkInfo.count === 1 ? "" : "s"} ` +
++                `(${Math.round(state.sinkInfo.volume).toLocaleString("de-CH")} m³ capacity). ${s} s. ` +
 +                "Catchments stop at the area edge – include the terrain uphill.");
 +            status("Water analysis ready.");
 +        } catch (error) {
@@ -568,20 +1378,282 @@ index 0000000..12ee5d5
 +        }
 +    }
 +
++    /* ============================================================
++       PONDS
++       ============================================================
++       Capacity: the depression-filled surface lies above the terrain in
++       closed hollows; water collects there until it spills over the lowest
++       point of the rim. capacity = Σ (spill level – terrain) × cell area.
++       That is pure geometry – it does not depend on rain.
++
++       Rain scenario (optional estimate): everything that drains through
++       the pond (its upstream area A, from the D8 accumulation) delivers
++       A × rain × runoff coefficient. The pond fills up to its capacity;
++       the rest overflows. Rain needed to fill it = capacity / (A × coef).
++       No infiltration over time, sewers or upstream retention (on the safe
++       side for the ponds, i.e. they fill rather too quickly).
++    */
++
++    function scenario() {
++        return { rain: Math.max(0, Number(opt("hydro-rain", 50))), coef: Math.min(1, Math.max(0, Number(opt("hydro-coef", 0.5)))) };
++    }
++
++    /* cells of a pond (indices into the grid) */
++    function pondCells(p) {
++        const g = state.grid, label = state.sinkLabel, out = [];
++        for (let j = p.j0; j <= p.j1; j++) for (let i = p.i0; i <= p.i1; i++) {
++            const k = j * g.nx + i;
++            if (label[k] === p.lid) out.push(k);
++        }
++        return out;
++    }
++
++    /* water level that holds `volume` (bisection between the bottom and the spill level) */
++    function levelFor(p, volume) {
++        const g = state.grid, a = g.cell * g.cell, cells = pondCells(p);
++        if (volume >= p.volume) return p.level;
++        let lo = Infinity;
++        for (const k of cells) if (g.z[k] < lo) lo = g.z[k];
++        let hi = p.level;
++        for (let it = 0; it < 40; it++) {
++            const m = (lo + hi) / 2;
++            let v = 0;
++            for (const k of cells) if (m > g.z[k]) v += (m - g.z[k]) * a;
++            if (v < volume) lo = m; else hi = m;
++        }
++        return (lo + hi) / 2;
++    }
++
++    function pondScenario(p) {
++        const { rain, coef } = scenario();
++        const inflow = p.upstream * rain / 1000 * coef;
++        const stored = Math.min(p.volume, inflow);
++        return {
++            inflow, stored,
++            overflow: Math.max(0, inflow - p.volume),
++            fillPct: p.volume > 0 ? 100 * stored / p.volume : 0,
++            rainToFill: coef > 0 && p.upstream > 0 ? p.volume / (p.upstream * coef) * 1000 : Infinity,
++            level: stored >= p.volume ? p.level : levelFor(p, stored)
++        };
++    }
++
 +    function buildSinks() {
 +        const minDepth = Number(opt("hydro-sink-depth", 0.1));
 +        const s = CORE.sinks(state.res, minDepth, Number(opt("hydro-sink-volume", 1)));
-+        state.polys = state.polys.filter(p => p.kind !== "sink");
-+        const keep = new Set(s.list.map(x => x.id));
 +        const g = state.grid;
++        state.sinkLabel = s.label;
++        state.polys = state.polys.filter(p => p.kind !== "sink");
++        const list = s.list.sort((a, b) => b.volume - a.volume);
 +        let volume = 0;
-+        for (const sink of s.list) {
-+            const rings = cornerRings(CORE.rings(s.label, g.nx, g.ny, v => v === sink.id));
-+            if (!rings.length) continue;
-+            volume += sink.volume;
-+            state.polys.push({ kind: "sink", rings, area: sink.area, volume: sink.volume, maxDepth: sink.maxDepth });
++        list.forEach((p, n) => {
++            // outline from a crop around the pond (fast on large grids)
++            const i0 = Math.max(0, p.i0 - 1), j0 = Math.max(0, p.j0 - 1);
++            const w = Math.min(g.nx - 1, p.i1 + 1) - i0 + 1, h = Math.min(g.ny - 1, p.j1 + 1) - j0 + 1;
++            const crop = new Uint8Array(w * h);
++            for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) crop[j * w + i] = s.label[(j0 + j) * g.nx + i0 + i] === p.id ? 1 : 0;
++            const rings = cornerRings(CORE.rings(crop, w, h).map(r => r.map(([a, b]) => [a + i0, b + j0])));
++            if (!rings.length) return;
++            const k = Math.round((p.j0 + p.j1) / 2) * g.nx + Math.round((p.i0 + p.i1) / 2);
++            volume += p.volume;
++            state.polys.push({
++                kind: "sink", name: `P${n + 1}`, lid: p.id, rings,
++                area: p.area, volume: p.volume, maxDepth: p.maxDepth, level: p.level, upstream: p.upstream,
++                i0: p.i0, i1: p.i1, j0: p.j0, j1: p.j1,
++                centre: rings[0] ? centroid(rings[0]) : [cellE(g, k), cellN(g, k)]
++            });
++        });
++        state.sinkInfo = { count: state.polys.filter(p => p.kind === "sink").length, volume };
++        renderPonds();
++    }
++
++    function centroid(r) {
++        let a = 0, x = 0, y = 0;
++        for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
++            const f = r[j][0] * r[i][1] - r[i][0] * r[j][1];
++            a += f; x += (r[j][0] + r[i][0]) * f; y += (r[j][1] + r[i][1]) * f;
 +        }
-+        state.sinkInfo = { count: keep.size, volume };
++        return a ? [x / (3 * a), y / (3 * a)] : r[0];
++    }
++
++    const fmtNum = (v, d = 0) => v.toLocaleString("de-CH", { minimumFractionDigits: d, maximumFractionDigits: d });
++
++    function renderPonds() {
++        const box = el("hydro-ponds");
++        if (!box) return;
++        const ponds = state.polys.filter(p => p.kind === "sink");
++        if (!ponds.length) { box.innerHTML = ""; return; }
++        const { rain, coef } = scenario();
++        let stored = 0, cap = 0, over = 0;
++        const rows = ponds.map(p => {
++            const sc = pondScenario(p);
++            stored += sc.stored; cap += p.volume; over += sc.overflow;
++            return `<tr><td>${p.name}</td><td>${fmtNum(p.volume, p.volume < 10 ? 1 : 0)}</td><td>${fmtNum(p.volume * 1000)}</td>` +
++                `<td>${p.maxDepth.toFixed(2)}</td><td>${sc.rainToFill === Infinity ? "–" : fmtNum(sc.rainToFill)}</td><td>${fmtNum(sc.fillPct)}</td></tr>`;
++        });
++        box.innerHTML =
++            `<div class="section-info">${ponds.length} pond${ponds.length === 1 ? "" : "s"}, capacity ${fmtNum(cap)} m³ (${fmtNum(cap * 1000)} l). ` +
++            `At ${rain} mm rain and runoff coefficient ${coef}: ${fmtNum(stored)} m³ stored, ${fmtNum(over)} m³ overflow.</div>` +
++            `<div class="hydro-table-wrap"><table class="hydro-table"><thead><tr><th>Pond</th><th>m³</th><th>litres</th><th>max m</th><th>fills at mm</th><th>% full</th></tr></thead>` +
++            `<tbody>${rows.slice(0, 200).join("")}</tbody></table></div>` +
++            (ponds.length > 200 ? `<div class="hint">${ponds.length - 200} more in the CSV.</div>` : "");
++    }
++
++    /*
++     * Closed 3D solid of the water in a pond at `level`: flat water surface,
++     * bottom on the terrain (corner heights averaged from the wet cells),
++     * vertical walls along the shore. Vertices in LV95.
++     */
++    function pondSolid(p, level) {
++        const g = state.grid, label = state.sinkLabel;
++        const x0 = g.E0 - g.cell / 2, y0 = g.N0 - g.cell / 2;
++        const i0 = p.i0, j0 = p.j0, W = p.i1 - p.i0 + 1, H = p.j1 - p.j0 + 1;
++        const wet = (i, j) => {
++            if (i < 0 || j < 0 || i >= W || j >= H) return false;
++            const k = (j0 + j) * g.nx + i0 + i;
++            return label[k] === p.lid && level - g.z[k] > 0.001;
++        };
++        const verts = [], tris = [];
++        const topId = new Int32Array((W + 1) * (H + 1)).fill(-1), botId = new Int32Array((W + 1) * (H + 1)).fill(-1);
++        const cornerZ = (a, b) => {
++            let s = 0, n = 0;
++            for (const [i, j] of [[a - 1, b - 1], [a, b - 1], [a - 1, b], [a, b]]) {
++                if (wet(i, j)) { s += g.z[(j0 + j) * g.nx + i0 + i]; n++; }
++            }
++            return Math.min(level - 0.002, s / n);
++        };
++        const top = (a, b) => {
++            const c = b * (W + 1) + a;
++            if (topId[c] < 0) { topId[c] = verts.length / 3; verts.push(x0 + (i0 + a) * g.cell, y0 + (j0 + b) * g.cell, level); }
++            return topId[c];
++        };
++        const bot = (a, b) => {
++            const c = b * (W + 1) + a;
++            if (botId[c] < 0) { botId[c] = verts.length / 3; verts.push(x0 + (i0 + a) * g.cell, y0 + (j0 + b) * g.cell, cornerZ(a, b)); }
++            return botId[c];
++        };
++        for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
++            if (!wet(i, j)) continue;
++            tris.push(top(i, j), top(i + 1, j), top(i + 1, j + 1), top(i, j), top(i + 1, j + 1), top(i, j + 1));
++            tris.push(bot(i, j), bot(i + 1, j + 1), bot(i + 1, j), bot(i, j), bot(i, j + 1), bot(i + 1, j + 1));
++            // walls where the neighbour is dry: outward normals
++            if (!wet(i, j - 1)) tris.push(bot(i, j), bot(i + 1, j), top(i + 1, j), bot(i, j), top(i + 1, j), top(i, j));
++            if (!wet(i + 1, j)) tris.push(bot(i + 1, j), bot(i + 1, j + 1), top(i + 1, j + 1), bot(i + 1, j), top(i + 1, j + 1), top(i + 1, j));
++            if (!wet(i, j + 1)) tris.push(bot(i + 1, j + 1), bot(i, j + 1), top(i, j + 1), bot(i + 1, j + 1), top(i, j + 1), top(i + 1, j + 1));
++            if (!wet(i - 1, j)) tris.push(bot(i, j + 1), bot(i, j), top(i, j), bot(i, j + 1), top(i, j), top(i, j + 1));
++        }
++        return { verts, tris };
++    }
++
++    function pondLevelForExport(p) {
++        return opt("hydro-pond-fill", "capacity") === "scenario" ? pondScenario(p).level : p.level;
++    }
++
++
++    function pondProps(p) {
++        const sc = pondScenario(p), { rain, coef } = scenario();
++        const r3 = v => Math.round(v * 1000) / 1000;
++        return {
++            kind: "pond", name: p.name,
++            capacity_m3: r3(p.volume), capacity_l: Math.round(p.volume * 1000),
++            area_m2: Math.round(p.area), max_depth_m: r3(p.maxDepth), spill_level_m: r3(p.level),
++            upstream_m2: Math.round(p.upstream),
++            rain_to_fill_mm: sc.rainToFill === Infinity ? null : Math.round(sc.rainToFill * 10) / 10,
++            scenario_rain_mm: rain, scenario_runoff_coef: coef,
++            scenario_inflow_m3: r3(sc.inflow), scenario_stored_m3: r3(sc.stored), scenario_overflow_m3: r3(sc.overflow),
++            scenario_fill_pct: Math.round(sc.fillPct * 10) / 10, scenario_level_m: r3(sc.level),
++            centre_e: r3(p.centre[0]), centre_n: r3(p.centre[1])
++        };
++    }
++
++    function pondTip(p) {
++        const sc = pondScenario(p), { rain } = scenario();
++        return `${p.name}: ${fmtNum(p.volume, 1)} m³ (${fmtNum(p.volume * 1000)} l), max. ${p.maxDepth.toFixed(2)} m, ${fmtArea(p.area)}<br>` +
++            `fills at ${sc.rainToFill === Infinity ? "–" : fmtNum(sc.rainToFill)} mm · at ${rain} mm: ${fmtNum(sc.fillPct)} % full`;
++    }
++
++    function pondOrigin() {
++        const g = state.grid;
++        return el("hydro-dxf-local")?.checked ? [Math.floor(g.area.minE / 100) * 100, Math.floor(g.area.minN / 100) * 100] : [0, 0];
++    }
++
++    function pondFileName(ext) {
++        const o = pondOrigin(), fill = opt("hydro-pond-fill", "capacity");
++        return `${baseName()}_ponds_${fill === "scenario" ? `rain${scenario().rain}mm` : "full"}_LV95${o[0] ? `_origin_${o[0]}_${o[1]}` : ""}.${ext}`;
++    }
++
++    function exportPondsCsv() {
++        const ponds = state.polys.filter(p => p.kind === "sink");
++        if (!ponds.length) { info("No ponds to export."); return; }
++        const cols = Object.keys(pondProps(ponds[0])).filter(k => k !== "kind");
++        const rows = [cols.join(";")];
++        for (const p of ponds) { const pr = pondProps(p); rows.push(cols.map(c => pr[c] ?? "").join(";")); }
++        download(pondFileName("csv"), "\ufeff" + rows.join("\r\n"), "text/csv");
++    }
++
++    /* All ponds in one OBJ, one named object per pond (Rhino, Blender, SketchUp). */
++    function exportPondsObj() {
++        const ponds = state.polys.filter(p => p.kind === "sink");
++        if (!ponds.length) { info("No ponds to export."); return; }
++        const [oE, oN] = pondOrigin();
++        const out = [`# ponds (water volumes), LV95${oE ? `, origin ${oE} ${oN}` : ""}, metres`];
++        let base = 1;
++        for (const p of ponds) {
++            const { verts, tris } = pondSolid(p, pondLevelForExport(p));
++            if (!tris.length) continue;
++            out.push(`o ${p.name}_${fmtNum(p.volume, 1).replace(/[’' ]/g, "")}m3`);
++            for (let k = 0; k < verts.length; k += 3) out.push(`v ${(verts[k] - oE).toFixed(3)} ${(verts[k + 1] - oN).toFixed(3)} ${verts[k + 2].toFixed(3)}`);
++            for (let k = 0; k < tris.length; k += 3) out.push(`f ${tris[k] + base} ${tris[k + 1] + base} ${tris[k + 2] + base}`);
++            base += verts.length / 3;
++        }
++        download(pondFileName("obj"), out.join("\n") + "\n", "text/plain");
++    }
++
++    /* All ponds together in one binary STL (closed solids, metres). */
++    function exportPondsStl() {
++        const ponds = state.polys.filter(p => p.kind === "sink");
++        if (!ponds.length) { info("No ponds to export."); return; }
++        const [oE, oN] = pondOrigin();
++        const solids = ponds.map(p => pondSolid(p, pondLevelForExport(p)));
++        const count = solids.reduce((n, s) => n + s.tris.length / 3, 0);
++        const buf = new ArrayBuffer(84 + count * 50), dv = new DataView(buf);
++        const head = `ponds LV95${oE ? ` origin ${oE} ${oN}` : ""} m`;
++        for (let i = 0; i < Math.min(80, head.length); i++) dv.setUint8(i, head.charCodeAt(i));
++        dv.setUint32(80, count, true);
++        let o = 84;
++        for (const { verts: V, tris: T } of solids) {
++            for (let k = 0; k < T.length; k += 3) {
++                const P = [T[k], T[k + 1], T[k + 2]].map(v => [V[v * 3] - oE, V[v * 3 + 1] - oN, V[v * 3 + 2]]);
++                const u = P[1].map((x, i) => x - P[0][i]), w = P[2].map((x, i) => x - P[0][i]);
++                const nrm = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
++                const L = Math.hypot(...nrm) || 1;
++                for (const x of nrm) { dv.setFloat32(o, x / L, true); o += 4; }
++                for (const p of P) for (const x of p) { dv.setFloat32(o, x, true); o += 4; }
++                o += 2;
++            }
++        }
++        download(pondFileName("stl"), new Blob([buf]), "model/stl");
++    }
++
++    /* flat water surfaces of all ponds (3D view), at capacity or scenario level */
++    function pondSurfaces(o) {
++        const geos = [];
++        for (const p of state.polys.filter(q => q.kind === "sink")) {
++            const level = pondLevelForExport(p);
++            const { verts, tris } = pondSolid(p, level);
++            const keep = [];
++            for (let k = 0; k < tris.length; k += 3) {
++                if (verts[tris[k] * 3 + 2] === level && verts[tris[k + 1] * 3 + 2] === level && verts[tris[k + 2] * 3 + 2] === level) keep.push(tris[k], tris[k + 1], tris[k + 2]);
++            }
++            if (!keep.length) continue;
++            const pos = new Float32Array(verts.length);
++            for (let k = 0; k < verts.length; k += 3) { pos[k] = verts[k] - o[0]; pos[k + 1] = verts[k + 1] - o[1]; pos[k + 2] = verts[k + 2] + 0.02; }
++            const geo = new THREE.BufferGeometry();
++            (geo.setAttribute ? geo.setAttribute("position", new THREE.BufferAttribute(pos, 3)) : geo.addAttribute("position", new THREE.BufferAttribute(pos, 3)));
++            (geo.setAttribute ? geo.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(verts.length / 3 * 2), 2)) : 0);
++            geo.setIndex(keep);
++            geos.push(geo);
++        }
++        return geos;
 +    }
 +
 +    function pathFrom(e, n) {
@@ -623,19 +1695,45 @@ index 0000000..12ee5d5
 +            (touches ? " – reaches the edge of the area, so it is probably larger: analyse a bigger area." : "."));
 +    }
 +
++    function stopPick() {
++        if (!state.pick) return;
++        map?.off("click", state.pick.onMap);
++        const dom = viewer?.renderer?.domElement;
++        dom?.removeEventListener("pointerdown", state.pick.onDown);
++        dom?.removeEventListener("pointerup", state.pick.onUp);
++        if (map) map.getContainer().style.cursor = "";
++        if (dom) dom.style.cursor = "";
++        state.pick = null;
++    }
++
++    /* Point for a drop path or catchment: a click on the map or in the 3D view. */
 +    function startPick(kind) {
 +        if (!state.res) { info("Run the analysis first."); return; }
-+        if (!map) return;
-+        if (state.pick) { map.off("click", state.pick); state.pick = null; map.getContainer().style.cursor = ""; }
-+        state.pick = event => {
-+            map.getContainer().style.cursor = "";
-+            state.pick = null;
++        stopPick();
++        const run = (e, n) => { stopPick(); kind === "path" ? pathFrom(e, n) : catchmentAt(e, n); };
++        const pick = {};
++        pick.onMap = event => {
 +            const [e, n] = proj4("EPSG:4326", "EPSG:2056", [event.latlng.lng, event.latlng.lat]);
-+            kind === "path" ? pathFrom(e, n) : catchmentAt(e, n);
++            run(e, n);
 +        };
-+        map.getContainer().style.cursor = "crosshair";
-+        map.once("click", state.pick);
-+        info(kind === "path" ? "Click where the drop of water starts." : "Click the point the catchment drains to (snaps to the nearest flow line).");
++        // 3D: a click, not the end of a drag (orbiting)
++        pick.onDown = event => { pick.down = [event.clientX, event.clientY]; };
++        pick.onUp = event => {
++            if (!pick.down || Math.hypot(event.clientX - pick.down[0], event.clientY - pick.down[1]) > 5) return;
++            const p = pick3d(event);
++            if (p) run(p[0], p[1]);
++        };
++        state.pick = pick;
++        if (map) { map.on("click", pick.onMap); map.getContainer().style.cursor = "crosshair"; }
++        const dom = viewer?.renderer?.domElement;
++        if (dom) {
++            dom.addEventListener("pointerdown", pick.onDown);
++            dom.addEventListener("pointerup", pick.onUp);
++            dom.style.cursor = "crosshair";
++        }
++        info(kind === "path"
++            ? "Click where the drop of water starts – in the 3D view or on the map."
++            : "Click the point the catchment drains to – in the 3D view or on the map (snaps to the nearest flow line).");
 +    }
 +
 +    /* ============================================================
@@ -756,31 +1854,64 @@ index 0000000..12ee5d5
 +        return { canvas: out, bounds: [[south, west], [north, east]] };
 +    }
 +
-+    /* BAFU map for the analysis area as an image in LV95 (WMS GetMap). */
-+    function bafuImage() {
++    /*
++     * BAFU map for the analysis area as an image in LV95. Requested in 1 km
++     * pieces at ~1 m per pixel (the map is made for 1:12'500; the service may
++     * return nothing for very coarse requests), then put together at up to
++     * 4096 px. Reports when the service sends only empty images (no mapped
++     * hazard here, or canton Lucerne, which publishes its own map).
++     */
++    async function bafuImage() {
 +        const g = state.grid;
-+        if (state.bafuImage) return Promise.resolve(state.bafuImage);
-+        const x0 = g.E0 - g.cell / 2, y0 = g.N0 - g.cell / 2;
-+        const W = Math.min(2048, g.nx), H = Math.max(1, Math.round(W * g.ny / g.nx));
-+        const url = new URL(WMS_URL);
-+        Object.entries({
-+            SERVICE: "WMS", VERSION: "1.3.0", REQUEST: "GetMap", LAYERS: BAFU_LAYER, STYLES: "",
-+            CRS: "EPSG:2056", BBOX: [x0, y0, x0 + g.nx * g.cell, y0 + g.ny * g.cell].join(","),
-+            WIDTH: String(W), HEIGHT: String(H), FORMAT: "image/png", TRANSPARENT: "true"
-+        }).forEach(([k, v]) => url.searchParams.set(k, v));
-+        return new Promise((resolve, reject) => {
++        if (state.bafuImage) return state.bafuImage;
++        const x0 = g.E0 - g.cell / 2, y0 = g.N0 - g.cell / 2, W = g.nx * g.cell, H = g.ny * g.cell;
++        const scale = Math.min(1, 4096 / Math.max(W, H));          // px per metre in the result
++        const out = document.createElement("canvas");
++        out.width = Math.max(1, Math.round(W * scale)); out.height = Math.max(1, Math.round(H * scale));
++        const ctx = out.getContext("2d");
++
++        const T = 1024, pieces = [];
++        for (let y = y0; y < y0 + H; y += T) for (let x = x0; x < x0 + W; x += T) pieces.push([x, y, Math.min(T, x0 + W - x), Math.min(T, y0 + H - y)]);
++
++        let failed = 0, filled = 0, next = 0, done = 0;
++        const load = ([x, y, w, h]) => new Promise(resolve => {
++            const url = new URL(WMS_URL);
++            Object.entries({
++                SERVICE: "WMS", VERSION: "1.3.0", REQUEST: "GetMap", LAYERS: BAFU_LAYER, STYLES: "",
++                CRS: "EPSG:2056", BBOX: [x, y, x + w, y + h].map(v => v.toFixed(2)).join(","),
++                WIDTH: String(Math.round(w)), HEIGHT: String(Math.round(h)), FORMAT: "image/png", TRANSPARENT: "true"
++            }).forEach(([k, v]) => url.searchParams.set(k, v));
 +            const img = new Image();
 +            img.crossOrigin = "anonymous";
 +            img.onload = () => {
-+                const c = document.createElement("canvas");
-+                c.width = W; c.height = H;
-+                c.getContext("2d").drawImage(img, 0, 0);
-+                state.bafuImage = c;
-+                resolve(c);
++                const dx = (x - x0) * scale, dy = (y0 + H - (y + h)) * scale;
++                ctx.drawImage(img, dx, dy, w * scale, h * scale);
++                resolve();
 +            };
-+            img.onerror = () => reject(new Error("The BAFU map could not be loaded (wms.geo.admin.ch)."));
++            img.onerror = () => { failed++; resolve(); };
 +            img.src = url.toString();
 +        });
++        const worker = async () => {
++            while (next < pieces.length) {
++                await load(pieces[next++]);
++                status(`Loading BAFU map ${++done}/${pieces.length}…`);
++            }
++        };
++        await Promise.all(Array.from({ length: Math.min(6, pieces.length) }, worker));
++
++        if (failed === pieces.length) throw new Error("The BAFU map could not be loaded from wms.geo.admin.ch (network or browser blocked the request).");
++        try {
++            const d = ctx.getImageData(0, 0, out.width, out.height).data;
++            for (let k = 3; k < d.length; k += 16) if (d[k] > 0) { filled++; break; }
++        } catch (error) {
++            throw new Error("The BAFU map loaded, but the browser does not allow using it in 3D (CORS).");
++        }
++        if (!filled) {
++            info("The BAFU map has no surface-runoff areas here: either none are mapped, or the area is in canton Lucerne, " +
++                "which publishes its own map (geo.lu.ch/map/oberflaechenabfluss).");
++        }
++        state.bafuImage = out;
++        return out;
 +    }
 +
 +    /* ============================================================
@@ -799,7 +1930,7 @@ index 0000000..12ee5d5
 +
 +        // official BAFU map as WMS tiles (independent of the analysis)
 +        const kind = opt("hydro-overlay", "acc");
-+        const showMap = el("hydro-show-map")?.checked !== false;
++        const showMap = !!el("hydro-show-map")?.checked;
 +        if (kind === "bafu" && showMap) {
 +            if (!state.bafuLayer) {
 +                state.bafuLayer = L.tileLayer.wms(WMS_URL, {
@@ -842,7 +1973,7 @@ index 0000000..12ee5d5
 +                    .bindTooltip(`Catchment ${fmtArea(p.area)}`, { sticky: true }).addTo(state.mapLayer);
 +            } else {
 +                L.polygon(latlngs, { color: "#1d3557", weight: 1, fillOpacity: 0.0 })
-+                    .bindTooltip(`Ponding area ${fmtArea(p.area)}, ${p.volume.toFixed(1)} m³, max. ${p.maxDepth.toFixed(2)} m`, { sticky: true })
++                    .bindTooltip(pondTip(p), { sticky: true })
 +                    .addTo(state.mapLayer);
 +            }
 +        }
@@ -851,8 +1982,94 @@ index 0000000..12ee5d5
 +    function legend(text) { if (el("hydro-legend")) el("hydro-legend").textContent = text; }
 +
 +    /* ============================================================
-+       DISPLAY: 3D (map draped on the terrain, lines on top)
-+       ============================================================ */
++       DISPLAY: 3D viewer
++       ============================================================
++       The maps are drawn on an invisible carrier mesh on the terrain
++       (transparent wherever the map has no colour); flow lines, paths and
++       outlines are draped ribbons. Potree draws every point as a square
++       facing the camera, so near the ground those squares cover anything
++       lying on the terrain: the shader therefore pulls the water layers a
++       little towards the camera (more with distance). Ground points no
++       longer hide them, buildings and trees still do. "Always on top"
++       switches the depth test off.
++    */
++
++    /*
++     * Depth offset = what a point square in front can cover: world size of
++     * one pixel at that distance x point size (px) / sin(viewing elevation).
++     * Vertices move along the view ray, so they stay on the same pixel.
++     */
++    const VERT = `
++        uniform float uBias;
++        uniform float uPxPerUnit;      // perspective: pixel size per metre of distance
++        uniform float uPxConst;        // orthographic: pixel size in metres
++        uniform float uPointPx;
++        varying vec2 vUv;
++        void main() {
++            vUv = uv;
++            vec4 mv = modelViewMatrix * vec4(position, 1.0);
++            float d = length(mv.xyz);
++            vec3 up = normalize((viewMatrix * vec4(0.0, 0.0, 1.0, 0.0)).xyz);
++            float sinElev = max(abs(dot(normalize(-mv.xyz), up)), 0.12);
++            float px = uPxConst + uPxPerUnit * d;
++            float b = min(0.6 * d, uBias + px * uPointPx / sinElev);
++            mv.xyz *= (d - b) / max(d, 1e-6);
++            gl_Position = projectionMatrix * mv;
++        }`;
++
++    /* per frame: pixel size from the camera and the viewport */
++    function updateBias(renderer, scene, camera) {
++        const u = this.material?.uniforms;
++        if (!u) return;
++        const h = renderer?.domElement?.clientHeight || renderer?.domElement?.height || 800;
++        if (camera.isOrthographicCamera) {
++            u.uPxPerUnit.value = 0;
++            u.uPxConst.value = (camera.top - camera.bottom) / (camera.zoom || 1) / h;
++        } else {
++            u.uPxPerUnit.value = 2 * Math.tan((camera.fov || 50) * Math.PI / 360) / (camera.zoom || 1) / h;
++            u.uPxConst.value = 0;
++        }
++        let size = 6;
++        try {
++            const m = currentPointCloud?.material;
++            if (m?.size) size = Math.max(3, Math.min(20, m.size * (m.pointSizeType === 0 ? 1 : 3)));
++        } catch (error) { /* default */ }
++        u.uPointPx.value = size + 2;
++    }
++
++    const FRAG = `
++        uniform sampler2D uMap;
++        uniform float uUseMap;
++        uniform vec3 uColor;
++        uniform float uOpacity;
++        varying vec2 vUv;
++        void main() {
++            vec4 c = uUseMap > 0.5 ? texture2D(uMap, vUv) : vec4(uColor, 1.0);
++            if (c.a * uOpacity < 0.02) discard;
++            gl_FragColor = vec4(c.rgb, c.a * uOpacity);
++        }`;
++
++    function layerMaterial({ map = null, colour = "#ffffff", opacity = 1, extraBias = 0 }) {
++        const mode = opt("hydro-3d-mode", "terrain");
++        return new THREE.ShaderMaterial({
++            uniforms: {
++                uMap: { value: map },
++                uUseMap: { value: map ? 1 : 0 },
++                uColor: { value: new THREE.Color(colour) },
++                uOpacity: { value: opacity },
++                uBias: { value: 0.3 + extraBias },
++                uPxPerUnit: { value: 0 },
++                uPxConst: { value: 0 },
++                uPointPx: { value: 8 }
++            },
++            vertexShader: VERT,
++            fragmentShader: FRAG,
++            transparent: true,
++            depthWrite: false,
++            depthTest: mode !== "top",
++            side: THREE.DoubleSide
++        });
++    }
 +
 +    function worldOffset(extent) {
 +        try {
@@ -863,6 +2080,11 @@ index 0000000..12ee5d5
 +            if (Math.abs(dx) > 100000 || Math.abs(dy) > 100000) return [dx, dy];
 +        } catch (error) { /* keep LV95 */ }
 +        return [0, 0];
++    }
++
++    function sceneOffset() {
++        const extent = currentTile && typeof swissTileExtentLV95 === "function" ? swissTileExtentLV95(0) : state.grid.area;
++        return worldOffset(extent);
 +    }
 +
 +    function terrainAt(e, n) {
@@ -878,90 +2100,200 @@ index 0000000..12ee5d5
 +    function clear3d() {
 +        if (!state.group3d) return;
 +        state.group3d.parent?.remove(state.group3d);
-+        state.group3d.traverse(o => { o.geometry?.dispose?.(); o.material?.map?.dispose?.(); o.material?.dispose?.(); });
++        state.group3d.traverse(o => { o.geometry?.dispose?.(); o.material?.uniforms?.uMap?.value?.dispose?.(); o.material?.dispose?.(); });
 +        state.group3d = null;
++        state.carrier = null;
 +        window.ATMO?.invalidate?.();
++        viewer?.dispatchEvent?.({ type: "hydro.changed" });
++    }
++
++    const setAttr = (geo, name, attr) => (geo.setAttribute ? geo.setAttribute(name, attr) : geo.addAttribute(name, attr));
++
++    /*
++     * Ribbon along a polyline, draped on the terrain (local coordinates
++     * relative to `o`). width in metres; closed rings wrap around.
++     */
++    function ribbon(pts, width, o, lift, closed = false) {
++        const P = closed ? [...pts, pts[0]] : pts;
++        const n = P.length;
++        if (n < 2) return null;
++        const pos = new Float32Array(n * 2 * 3), uv = new Float32Array(n * 2 * 2), index = [];
++        for (let k = 0; k < n; k++) {
++            const a = P[Math.max(0, k - 1)], b = P[Math.min(n - 1, k + 1)];
++            let tx = b[0] - a[0], ty = b[1] - a[1];
++            const L = Math.hypot(tx, ty) || 1;
++            tx /= L; ty /= L;
++            const nx = -ty * width / 2, ny = tx * width / 2;
++            for (let s = 0; s < 2; s++) {
++                const e = P[k][0] + (s ? -nx : nx), m = P[k][1] + (s ? -ny : ny);
++                pos.set([e - o[0], m - o[1], terrainAt(e, m) + lift], (k * 2 + s) * 3);
++            }
++            if (k + 1 < n) {
++                const v = k * 2;
++                index.push(v, v + 1, v + 3, v, v + 3, v + 2);
++            }
++        }
++        const geo = new THREE.BufferGeometry();
++        setAttr(geo, "position", new THREE.BufferAttribute(pos, 3));
++        setAttr(geo, "uv", new THREE.BufferAttribute(uv, 2));
++        geo.setIndex(index);
++        return geo;
++    }
++
++    function mergeGeometries(list) {
++        let nv = 0, ni = 0;
++        for (const g of list) { nv += g.attributes.position.count; ni += g.index.count; }
++        const pos = new Float32Array(nv * 3), uv = new Float32Array(nv * 2), idx = new Uint32Array(ni);
++        let ov = 0, oi = 0;
++        for (const g of list) {
++            pos.set(g.attributes.position.array, ov * 3);
++            const I = g.index.array;
++            for (let k = 0; k < I.length; k++) idx[oi + k] = I[k] + ov;
++            ov += g.attributes.position.count; oi += I.length;
++            g.dispose();
++        }
++        const geo = new THREE.BufferGeometry();
++        setAttr(geo, "position", new THREE.BufferAttribute(pos, 3));
++        setAttr(geo, "uv", new THREE.BufferAttribute(uv, 2));
++        geo.setIndex(new THREE.BufferAttribute(idx, 1));
++        return geo;
++    }
++
++    let drawSerial = 0;
++
++    /*
++     * The water layers live in their own scene, drawn right after Potree has
++     * drawn and composited the point cloud ("render.pass.scene" without a
++     * render target): the depth buffer then holds the points, so the layers
++     * blend over the point colours and are hidden by buildings and trees.
++     * (Objects in viewer.scene.scene are drawn before the points and would be
++     * painted over by them.)
++     */
++    /*
++     * Shared with design.js: scenes drawn right after Potree's point pass
++     * ("render.pass.scene" without a render target), in `order`.
++     */
++    function hookRender() {
++        if (state.hooked || typeof viewer === "undefined" || !viewer?.addEventListener) return;
++        state.scene3d = new THREE.Scene();
++        swissOverlayScene(state.scene3d, 20);
++        state.hooked = true;
 +    }
 +
 +    async function draw3d() {
++        const serial = ++drawSerial;
 +        clear3d();
-+        if (!el("hydro-show-3d")?.checked || !state.grid) return;
++        if (!state.grid || opt("hydro-3d-mode", "terrain") === "off") return;
 +        if (typeof viewer === "undefined" || !viewer?.scene?.scene || typeof THREE === "undefined") return;
++        hookRender();
 +
 +        const g = state.grid;
-+        const extent = currentTile && typeof swissTileExtentLV95 === "function" ? swissTileExtentLV95(0) : g.area;
-+        const [dx, dy] = worldOffset(extent);
++        const [dx, dy] = sceneOffset();
++        const x0 = g.E0 - g.cell / 2, y0 = g.N0 - g.cell / 2, W = g.nx * g.cell, H = g.ny * g.cell;
++        const o = [x0, y0];                                  // local origin: no float32 jitter
 +        const group = new THREE.Group();
-+        group.name = "hydro";
-+        const setAttr = (geo, name, attr) => (geo.setAttribute ? geo.setAttribute(name, attr) : geo.addAttribute(name, attr));
++        group.name = "swiss-hydro";
++        group.position.set(x0 + dx, y0 + dy, 0);
 +
-+        // draped map
++        // the map texture
 +        const kind = opt("hydro-overlay", "acc");
 +        let canvas = null;
 +        if (kind === "bafu") {
 +            try { canvas = await bafuImage(); } catch (error) { info(error.message); }
++            if (serial !== drawSerial) return;
 +        } else {
 +            const px = overlayPixels(kind);
 +            if (px) canvas = gridCanvas(px);
 +        }
++
++        // carrier mesh on the terrain (also the target for clicks in 3D)
++        const step = Math.max(1, Math.ceil(Math.max(g.nx, g.ny) / 500));
++        const cx = Math.ceil(g.nx / step), cy = Math.ceil(g.ny / step);
++        const pos = new Float32Array((cx + 1) * (cy + 1) * 3), uv = new Float32Array((cx + 1) * (cy + 1) * 2);
++        for (let b = 0; b <= cy; b++) for (let a = 0; a <= cx; a++) {
++            const e = x0 + Math.min(W, a * step * g.cell), n = y0 + Math.min(H, b * step * g.cell);
++            const v = b * (cx + 1) + a;
++            pos.set([e - x0, n - y0, terrainAt(e, n) + 0.05], v * 3);
++            uv.set([(e - x0) / W, (n - y0) / H], v * 2);
++        }
++        const index = new Uint32Array(cx * cy * 6);
++        let q = 0;
++        for (let b = 0; b < cy; b++) for (let a = 0; a < cx; a++) {
++            const v = b * (cx + 1) + a;
++            index.set([v, v + 1, v + cx + 2, v, v + cx + 2, v + cx + 1], q); q += 6;
++        }
++        const geo = new THREE.BufferGeometry();
++        setAttr(geo, "position", new THREE.BufferAttribute(pos, 3));
++        setAttr(geo, "uv", new THREE.BufferAttribute(uv, 2));
++        geo.setIndex(new THREE.BufferAttribute(index, 1));
++        geo.computeBoundingSphere();
++
++        let tex = null;
 +        if (canvas) {
-+            const step = Math.max(1, Math.ceil(Math.max(g.nx, g.ny) / 400));
-+            const cx = Math.ceil(g.nx / step), cy = Math.ceil(g.ny / step);
-+            const W = g.nx * g.cell, H = g.ny * g.cell, x0 = g.E0 - g.cell / 2, y0 = g.N0 - g.cell / 2;
-+            const pos = new Float32Array((cx + 1) * (cy + 1) * 3), uv = new Float32Array((cx + 1) * (cy + 1) * 2);
-+            for (let b = 0; b <= cy; b++) for (let a = 0; a <= cx; a++) {
-+                const e = x0 + Math.min(W, a * step * g.cell), n = y0 + Math.min(H, b * step * g.cell);
-+                const v = (b * (cx + 1) + a);
-+                pos.set([e + dx, n + dy, terrainAt(e, n) + 0.25], v * 3);
-+                uv.set([(e - x0) / W, (n - y0) / H], v * 2);
-+            }
-+            const index = [];
-+            for (let b = 0; b < cy; b++) for (let a = 0; a < cx; a++) {
-+                const v = b * (cx + 1) + a;
-+                index.push(v, v + 1, v + cx + 2, v, v + cx + 2, v + cx + 1);
-+            }
-+            const geo = new THREE.BufferGeometry();
-+            setAttr(geo, "position", new THREE.BufferAttribute(pos, 3));
-+            setAttr(geo, "uv", new THREE.BufferAttribute(uv, 2));
-+            geo.setIndex(index);
-+            const tex = new THREE.CanvasTexture(canvas);
++            tex = new THREE.CanvasTexture(canvas);
 +            tex.magFilter = THREE.NearestFilter;
-+            const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
-+                map: tex, transparent: true, depthWrite: false, side: THREE.DoubleSide, opacity: 0.9
-+            }));
-+            mesh.renderOrder = 5;
++            tex.minFilter = THREE.LinearFilter;
++            tex.generateMipmaps = false;
++        }
++        const carrier = new THREE.Mesh(geo, layerMaterial({ map: tex, opacity: tex ? Number(opt("hydro-3d-opacity", 0.8)) : 0 }));
++        carrier.renderOrder = 20;
++        group.add(carrier);
++        state.carrier = carrier;
++
++        // ribbons: width grows with the flow (and never thinner than ~1.5 cells)
++        const minW = g.cell * 1.5;
++        const add = (geos, colour, extraBias, order, opacity = order === 24 ? 0.55 : 0.95) => {
++            const list = geos.filter(Boolean);
++            if (!list.length) return;
++            const mesh = new THREE.Mesh(mergeGeometries(list), layerMaterial({ colour, opacity, extraBias }));
++            mesh.renderOrder = order;
 +            group.add(mesh);
-+        }
-+
-+        // lines
-+        const addLines = (list, colour, lift) => {
-+            const p = [];
-+            for (const pts of list) {
-+                for (let k = 0; k + 1 < pts.length; k++) {
-+                    const [a, b] = [pts[k], pts[k + 1]];
-+                    p.push(a[0] + dx, a[1] + dy, terrainAt(a[0], a[1]) + lift, b[0] + dx, b[1] + dy, terrainAt(b[0], b[1]) + lift);
-+                }
-+            }
-+            if (!p.length) return;
-+            const geo = new THREE.BufferGeometry();
-+            setAttr(geo, "position", new THREE.Float32BufferAttribute(p, 3));
-+            const lines = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: new THREE.Color(colour) }));
-+            lines.renderOrder = 10;
-+            group.add(lines);
 +        };
-+        for (let o = 1; o <= 6; o++) {
-+            addLines(state.lines.filter(l => l.kind === "flow" && Math.min(l.order, 6) === o).map(l => l.pts), ORDER_COLOURS[o - 1], 0.35);
++        for (let ord = 1; ord <= 6; ord++) {
++            const w = Math.max(minW, [0.8, 1.4, 2.2, 3.2, 4.4, 6][ord - 1]);
++            add(state.lines.filter(l => l.kind === "flow" && Math.min(l.order, 6) === ord).map(l => ribbon(l.pts, w, o, 0.1)),
++                ORDER_COLOURS[ord - 1], 0.15 + ord * 0.02, 30 + ord);
 +        }
-+        addLines(state.lines.filter(l => l.kind === "path").map(l => l.pts), "#e63946", 0.5);
-+        addLines(state.polys.filter(p => p.kind === "catchment").flatMap(p => p.rings.map(r => [...r, r[0]])), "#7b2cbf", 0.45);
-+        addLines(state.polys.filter(p => p.kind === "sink").flatMap(p => p.rings.map(r => [...r, r[0]])), "#1d3557", 0.4);
++        add(pondSurfaces(o), "#2b7bd6", 0.2, 24);
++        add(state.polys.filter(p => p.kind === "sink").flatMap(p => p.rings.map(r => ribbon(r, Math.max(minW, 0.8), o, 0.1, true))), "#1d3557", 0.25, 25);
++        add(state.polys.filter(p => p.kind === "catchment").flatMap(p => p.rings.map(r => ribbon(r, Math.max(minW, 1.5), o, 0.1, true))), "#7b2cbf", 0.45, 40);
++        add(state.lines.filter(l => l.kind === "path").map(l => ribbon(l.pts, Math.max(minW, 1.6), o, 0.1)), "#e63946", 0.5, 41);
 +
++        if (serial !== drawSerial) { group.traverse(x => { x.geometry?.dispose?.(); x.material?.dispose?.(); }); return; }
++        group.traverse(m => { if (m.isMesh) m.onBeforeRender = updateBias; });
 +        state.group3d = group;
-+        viewer.scene.scene.add(group);
++        state.offset = [dx, dy];
++        (state.scene3d || viewer.scene.scene).add(group);
 +        window.ATMO?.invalidate?.();
 +    }
 +
++    /* Click in the 3D view -> LV95 (carrier mesh first, else the point cloud). */
++    function pick3d(event) {
++        const dom = viewer?.renderer?.domElement;
++        if (!dom) return null;
++        const rect = dom.getBoundingClientRect();
++        const mouse = { x: event.clientX - rect.left, y: event.clientY - rect.top };
++        const camera = viewer.scene.getActiveCamera();
++        const [dx, dy] = state.offset || sceneOffset();
++
++        if (state.carrier) {
++            const ray = new THREE.Raycaster();
++            ray.setFromCamera(new THREE.Vector2(mouse.x / rect.width * 2 - 1, -(mouse.y / rect.height) * 2 + 1), camera);
++            const hit = ray.intersectObject(state.carrier)[0];
++            if (hit) return [hit.point.x - dx, hit.point.y - dy];
++        }
++        try {
++            const I = Potree.Utils.getMousePointCloudIntersection(mouse, camera, viewer, viewer.scene.pointclouds);
++            if (I?.location) return [I.location.x - dx, I.location.y - dy];
++        } catch (error) { /* no point cloud */ }
++        return null;
++    }
++
 +    function refresh() {
++        const kind = opt("hydro-overlay", "acc");
++        legend(kind === "bafu"
++            ? "BAFU Gefährdungskarte Oberflächenabfluss: flow depth classes for rare events (> 100 years). On the small map it appears only when zoomed in (about 1:25'000 and closer)."
++            : (overlayPixels(kind)?.legend || ""));
 +        drawMap();
 +        draw3d();
 +        updateButtons();
@@ -998,13 +2330,13 @@ index 0000000..12ee5d5
 +     * DXF R12: polylines per layer; 3D: vertices on the bare terrain
 +     * (densified to the grid cell). origin [E, N] is subtracted.
 +     */
-+    function buildDxf(items, { drape, origin = [0, 0] }) {
++    function buildDxf(items, { drape, origin = [0, 0], texts = [], faces = [] }) {
 +        const [oE, oN] = origin;
 +        const f = v => v.toFixed(3);
 +        const out = [];
 +        const g = (c, v) => out.push(String(c), String(v));
 +        const layers = new Map();
-+        for (const it of items) layers.set(it.layer, it.aci);
++        for (const it of [...items, ...texts, ...faces]) layers.set(it.layer, it.aci);
 +
 +        g(0, "SECTION"); g(2, "HEADER"); g(9, "$ACADVER"); g(1, "AC1009"); g(9, "$INSUNITS"); g(70, 6); g(0, "ENDSEC");
 +        g(0, "SECTION"); g(2, "TABLES"); g(0, "TABLE"); g(2, "LAYER"); g(70, layers.size);
@@ -1035,6 +2367,21 @@ index 0000000..12ee5d5
 +            }
 +            g(0, "SEQEND"); g(8, it.layer);
 +        }
++        for (const t of texts) {
++            const z = drape ? t.z : 0;
++            g(0, "TEXT"); g(8, t.layer); g(10, f(t.e - oE)); g(20, f(t.n - oN)); g(30, f(z));
++            g(40, t.h.toFixed(2)); g(1, t.text); g(72, 1); g(73, 2);
++            g(11, f(t.e - oE)); g(21, f(t.n - oN)); g(31, f(z));
++        }
++        // closed pond volumes as 3D faces (Rhino / AutoCAD: one mesh per layer object)
++        for (const fc of faces) {
++            const V = fc.verts, T = fc.tris;
++            for (let k = 0; k < T.length; k += 3) {
++                g(0, "3DFACE"); g(8, fc.layer);
++                const pts = [T[k], T[k + 1], T[k + 2], T[k + 2]];
++                pts.forEach((v, q) => { g(10 + q, f(V[v * 3] - oE)); g(20 + q, f(V[v * 3 + 1] - oN)); g(30 + q, f(V[v * 3 + 2])); });
++            }
++        }
 +        g(0, "ENDSEC"); g(0, "EOF");
 +        return out.join("\r\n") + "\r\n";
 +    }
@@ -1058,7 +2405,16 @@ index 0000000..12ee5d5
 +        const g = state.grid;
 +        const origin = local ? [Math.floor(g.area.minE / 100) * 100, Math.floor(g.area.minN / 100) * 100] : [0, 0];
 +        const name = `${baseName()}_LV95${drape ? "_3D" : ""}${local ? `_origin_${origin[0]}_${origin[1]}` : ""}.dxf`;
-+        download(name, buildDxf(exportItems(), { drape, origin }), "application/dxf");
++        const ponds = state.polys.filter(p => p.kind === "sink");
++        const h = Math.max(0.5, g.cell * 1.5);
++        const texts = ponds.map(p => ({
++            layer: "WASSER_SENKE_TEXT", aci: 7, e: p.centre[0], n: p.centre[1], z: p.level, h,
++            text: `${p.name} ${fmtNum(p.volume, 1)} m3`
++        }));
++        const faces = el("hydro-dxf-volumes")?.checked
++            ? ponds.map(p => ({ layer: "WASSER_SENKE_VOLUMEN", aci: 5, ...pondSolid(p, pondLevelForExport(p)) }))
++            : [];
++        download(name, buildDxf(exportItems(), { drape, origin, texts, faces }), "application/dxf");
 +    }
 +
 +    function exportGeoJson() {
@@ -1080,7 +2436,7 @@ index 0000000..12ee5d5
 +                type: "Feature",
 +                properties: p.kind === "catchment"
 +                    ? { kind: "catchment", area_m2: Math.round(p.area), outlet_e: round(p.outlet[0]), outlet_n: round(p.outlet[1]) }
-+                    : { kind: "ponding_area", area_m2: Math.round(p.area), volume_m3: round(p.volume), max_depth_m: round(p.maxDepth) },
++                    : pondProps(p),
 +                geometry: rings.length === 1 ? { type: "Polygon", coordinates: rings } : { type: "MultiPolygon", coordinates: rings.map(r => [r]) }
 +            });
 +        }
@@ -1137,7 +2493,7 @@ index 0000000..12ee5d5
 +
 +    function updateButtons() {
 +        const ready = !!state.res && !state.busy;
-+        for (const id of ["hydro-path", "hydro-catchment", "hydro-dxf", "hydro-geojson", "hydro-png", "hydro-asc", "hydro-clear-picks"]) {
++        for (const id of ["hydro-path", "hydro-catchment", "hydro-dxf", "hydro-geojson", "hydro-png", "hydro-asc", "hydro-clear-picks", "hydro-ponds-csv", "hydro-ponds-obj", "hydro-ponds-stl"]) {
 +            if (el(id)) el(id).disabled = !ready;
 +        }
 +        if (el("hydro-run")) el("hydro-run").disabled = state.busy;
@@ -1161,11 +2517,21 @@ index 0000000..12ee5d5
 +        }
 +        el("hydro-overlay")?.addEventListener("change", refresh);
 +        el("hydro-show-map")?.addEventListener("change", drawMap);
-+        el("hydro-show-3d")?.addEventListener("change", draw3d);
 +        el("hydro-dxf")?.addEventListener("click", exportDxf);
 +        el("hydro-geojson")?.addEventListener("click", exportGeoJson);
 +        el("hydro-png")?.addEventListener("click", () => exportPng().catch(err => info(err.message)));
 +        el("hydro-asc")?.addEventListener("click", exportAsc);
++        for (const id of ["hydro-rain", "hydro-coef"]) el(id)?.addEventListener("change", () => { if (state.res) { renderPonds(); refresh(); } });
++        el("hydro-pond-fill")?.addEventListener("change", () => { if (state.res) draw3d(); });
++        el("hydro-ponds-csv")?.addEventListener("click", exportPondsCsv);
++        el("hydro-ponds-obj")?.addEventListener("click", exportPondsObj);
++        el("hydro-ponds-stl")?.addEventListener("click", exportPondsStl);
++        el("hydro-3d-mode")?.addEventListener("change", draw3d);
++        el("hydro-3d-opacity")?.addEventListener("change", draw3d);
++        setInterval(() => {
++            const cloud = typeof currentPointCloud !== "undefined" ? currentPointCloud : null;
++            if (cloud !== state.cloudSeen) { state.cloudSeen = cloud; if (state.grid) draw3d(); }
++        }, 1500);
 +        updateButtons();
 +    }
 +
@@ -1174,11 +2540,11 @@ index 0000000..12ee5d5
 +
 +    window.swissHydro = {
 +        state, analyse,
-+        _test: { core: CORE, chaikin, simplify, ringArea, buildDxf, hydroCore }
++        _test: { core: CORE, chaikin, simplify, ringArea, buildDxf, hydroCore, buildSinks, pondSolid, pondScenario, levelFor }
 +    };
 +})();
 diff --git a/index.html b/index.html
-index 6b8f66e..237372f 100644
+index 6b8f66e..dd246b6 100644
 --- a/index.html
 +++ b/index.html
 @@ -111,7 +111,7 @@
@@ -1190,7 +2556,7 @@ index 6b8f66e..237372f 100644
              <summary>Map and search</summary>
              <div class="fold-body">
                  <div class="search-row">
-@@ -139,7 +139,7 @@
+@@ -139,19 +139,63 @@
              </div>
          </details>
  
@@ -1199,7 +2565,55 @@ index 6b8f66e..237372f 100644
              <summary>Tiles <span id="tile-count" class="badge">0</span></summary>
              <div class="fold-body no-pad">
                  <div id="tile-list"></div>
-@@ -151,7 +151,7 @@
+             </div>
+         </details>
+ 
++        <details class="fold">
++            <summary>Own model</summary>
++            <div class="fold-body">
++                <div class="ctrl">
++                    <label for="design-file">Model or terrain (STL, OBJ, GeoTIFF, ASC)</label>
++                    <input id="design-file" type="file" accept=".stl,.obj,.tif,.tiff,.asc">
++                </div>
++                <div class="ctrl">
++                    <label for="design-mode">The model</label>
++                    <select id="design-mode">
++                        <option value="replace" selected>replaces the terrain where it lies (re-grading, new ground)</option>
++                        <option value="add">is placed on top of the terrain (walls, buildings, dams)</option>
++                    </select>
++                    <label><input id="design-use" type="checkbox" checked> Use in the water analysis</label>
++                    <label><input id="design-show" type="checkbox" checked> Show in 3D</label>
++                </div>
++                <div class="ctrl">
++                    <label>Local coordinates only: origin (LV95 is detected automatically)</label>
++                    <div class="ctrl two">
++                        <input id="design-origin-e" type="number" placeholder="E, e.g. 2600000" step="any">
++                        <input id="design-origin-n" type="number" placeholder="N, e.g. 1200000" step="any">
++                    </div>
++                    <div class="ctrl two">
++                        <input id="design-origin-h" type="number" placeholder="base height (m)" step="any">
++                        <select id="design-unit">
++                            <option value="1" selected>metres</option>
++                            <option value="0.01">centimetres</option>
++                            <option value="0.001">millimetres</option>
++                        </select>
++                    </div>
++                    <label><input id="design-yup" type="checkbox"> File is Y-up (local coordinates)</label>
++                </div>
++                <div class="ctrl">
++                    <button id="design-remove" type="button" disabled>Remove model</button>
++                </div>
++                <div id="design-info" class="section-info">
++                    Analyse a design: import the planned terrain or buildings, then run the water analysis
++                    (area “Own model”). Files exported here with a local origin are placed automatically.
++                    STL stores 32-bit numbers (about 25 cm steps at LV95 size): export STL with a local origin,
++                    or use OBJ / GeoTIFF.
++                </div>
++            </div>
++        </details>
++
+     </aside>
+ 
      <!-- Right dock: tile, display, appearance, sections, export -->
      <aside id="dock-right" class="dock">
  
@@ -1208,7 +2622,7 @@ index 6b8f66e..237372f 100644
              <summary>Selected tile</summary>
              <div class="fold-body">
                  <div id="selected-title">No tile selected</div>
-@@ -175,7 +175,7 @@
+@@ -175,7 +219,7 @@
              </div>
          </details>
  
@@ -1217,7 +2631,7 @@ index 6b8f66e..237372f 100644
              <summary>Colour</summary>
              <div class="fold-body">
                  <label for="color-mode" class="control-label">Colour points by</label>
-@@ -268,7 +268,7 @@
+@@ -268,7 +312,7 @@
              </div>
          </details>
  
@@ -1226,7 +2640,7 @@ index 6b8f66e..237372f 100644
              <summary>Trees</summary>
              <div class="fold-body">
                  <div class="ctrl">
-@@ -310,7 +310,151 @@
+@@ -310,7 +354,200 @@
              </div>
          </details>
  
@@ -1282,19 +2696,23 @@ index 6b8f66e..237372f 100644
 +                <div class="ctrl">
 +                    <label for="hydro-area">Area</label>
 +                    <select id="hydro-area">
-+                        <option value="auto" selected>Print area, else tile, else map view</option>
++                        <option value="auto" selected>Own model, else print area, else tile, else map view</option>
++                        <option value="model">Own model + margin</option>
 +                        <option value="tile">Selected tile</option>
 +                        <option value="print">Print area</option>
-+                        <option value="view">Map view</option>
++                        <option value="view">Map view (zoom the small map out for up to 10 × 10 km)</option>
 +                    </select>
 +                </div>
 +                <div class="ctrl">
 +                    <label for="hydro-res">Resolution</label>
 +                    <select id="hydro-res">
-+                        <option value="auto" selected>Auto (0.5 m small areas, 1 m up to ~2 km², else 2 m)</option>
++                        <option value="auto" selected>Auto (0.5 m small · 1 m to 3 × 3 km · 2–5 m to 10 × 10 km)</option>
 +                        <option value="0.5">0.5 m (swissALTI3D native)</option>
 +                        <option value="1">1 m</option>
 +                        <option value="2">2 m</option>
++                        <option value="3">3 m</option>
++                        <option value="5">5 m</option>
++                        <option value="10">10 m</option>
 +                    </select>
 +                </div>
 +                <div class="ctrl">
@@ -1347,19 +2765,64 @@ index 6b8f66e..237372f 100644
 +                    </div>
 +                </div>
 +                <div class="ctrl two">
++                    <div>
++                        <label for="hydro-rain">Rain scenario (mm)</label>
++                        <input id="hydro-rain" type="number" min="0" step="5" value="50">
++                    </div>
++                    <div>
++                        <label for="hydro-coef">Runoff coefficient</label>
++                        <select id="hydro-coef">
++                            <option value="0.2">0.2 (meadow, forest)</option>
++                            <option value="0.5" selected>0.5 (mixed)</option>
++                            <option value="0.8">0.8 (dense settlement)</option>
++                            <option value="1">1.0 (sealed, worst case)</option>
++                        </select>
++                    </div>
++                </div>
++                <div id="hydro-ponds"></div>
++                <div class="ctrl">
++                    <label for="hydro-pond-fill">Pond volumes (3D view and export)</label>
++                    <select id="hydro-pond-fill">
++                        <option value="capacity" selected>Full to the spill point (capacity)</option>
++                        <option value="scenario">Filled by the rain scenario</option>
++                    </select>
++                    <button id="hydro-ponds-stl" type="button" disabled>Ponds STL</button>
++                    <button id="hydro-ponds-obj" type="button" disabled>Ponds OBJ</button>
++                    <button id="hydro-ponds-csv" type="button" disabled>Ponds CSV</button>
++                </div>
++                <div class="ctrl two">
 +                    <button id="hydro-path" type="button" disabled>Drop of water…</button>
 +                    <button id="hydro-catchment" type="button" disabled>Catchment…</button>
 +                </div>
 +                <div class="ctrl">
 +                    <button id="hydro-clear-picks" type="button" disabled>Clear paths and catchments</button>
 +                </div>
++                <div class="ctrl two">
++                    <div>
++                        <label for="hydro-3d-mode">3D viewer</label>
++                        <select id="hydro-3d-mode">
++                            <option value="terrain" selected>On the terrain</option>
++                            <option value="top">Always on top</option>
++                            <option value="off">Hidden</option>
++                        </select>
++                    </div>
++                    <div>
++                        <label for="hydro-3d-opacity">Map opacity</label>
++                        <select id="hydro-3d-opacity">
++                            <option value="0.5">50 %</option>
++                            <option value="0.65">65 %</option>
++                            <option value="0.8" selected>80 %</option>
++                            <option value="1">100 %</option>
++                        </select>
++                    </div>
++                </div>
 +                <div class="ctrl">
-+                    <label><input id="hydro-show-map" type="checkbox" checked> Show on map</label>
-+                    <label><input id="hydro-show-3d" type="checkbox" checked> Show in 3D (on the terrain)</label>
++                    <label><input id="hydro-show-map" type="checkbox"> Also show on the small map</label>
 +                </div>
 +                <div class="ctrl">
 +                    <label><input id="hydro-dxf-3d" type="checkbox" checked> DXF on the terrain (3D polylines)</label>
-+                    <label><input id="hydro-dxf-local" type="checkbox"> DXF with local origin (for Rhino)</label>
++                    <label><input id="hydro-dxf-volumes" type="checkbox" checked> DXF with pond volumes (3D faces)</label>
++                    <label><input id="hydro-dxf-local" type="checkbox"> Local origin for DXF / STL / OBJ (for Rhino)</label>
 +                </div>
 +                <div class="ctrl">
 +                    <button id="hydro-dxf" type="button" disabled>DXF</button>
@@ -1379,7 +2842,19 @@ index 6b8f66e..237372f 100644
              <summary>Surfaces</summary>
              <div class="fold-body">
                  <div class="ctrl">
-@@ -343,7 +487,7 @@
+@@ -324,6 +561,11 @@
+                         <option value="sb3d" selected>swissBUILDINGS3D (clean roofs and walls)</option>
+                         <option value="lidar">From the LiDAR points</option>
+                     </select>
++                    <label for="surf-lod" class="control-label">Building detail (swissBUILDINGS3D)</label>
++                    <select id="surf-lod">
++                        <option value="lod2" selected>LOD2 as published (with roof overhangs)</option>
++                        <option value="flush">LOD2 without roof overhangs</option>
++                    </select>
+                     <label><input id="surf-check-lidar" type="checkbox" checked> Check building heights against LiDAR (slower)</label>
+                     <label><input id="surf-mark-diff" type="checkbox"> Mark roofs that differ from LiDAR by &gt; 1 m (red)</label>
+                     <label for="surf-style" class="control-label">Look</label>
+@@ -343,7 +585,7 @@
              </div>
          </details>
  
@@ -1388,7 +2863,7 @@ index 6b8f66e..237372f 100644
              <summary>3D print (STL)</summary>
              <div class="fold-body">
                  <div class="ctrl">
-@@ -370,9 +514,10 @@
+@@ -370,9 +612,15 @@
                      </select>
                      <label for="print-detail" class="control-label">Detail</label>
                      <select id="print-detail">
@@ -1398,10 +2873,15 @@ index 6b8f66e..237372f 100644
                          <option value="300">Coarse (300 cells per side)</option>
 -                        <option value="500" selected>Medium (500)</option>
 -                        <option value="800">Fine (800, large file)</option>
++                    </select>
++                    <label for="print-lod" class="control-label">Building detail</label>
++                    <select id="print-lod">
++                        <option value="flush" selected>LOD2 without roof overhangs (printable)</option>
++                        <option value="lod2">LOD2 as published (overhangs need supports)</option>
                      </select>
                      <span class="control-label">Print area (LV95, max. 2000 × 2000 m – may cross tile borders)</span>
                      <label>Centre E <input id="print-ce" type="number" step="10"></label>
-@@ -395,15 +540,16 @@
+@@ -395,15 +643,16 @@
                      <button id="print-all-pos" type="button">Positive</button>
                      <button id="print-all-neg" type="button">Negative mould</button>
                      <div class="section-info">
@@ -1409,8 +2889,8 @@ index 6b8f66e..237372f 100644
 -                        area itself. The mould is mirrored and has a rim: pour into it and turn the cast over.
 -                        Roof overhangs become vertical (printable without supports).
 +                        Closed solids in millimetres at the chosen scale, loaded for the print area itself:
-+                        terrain from swissALTI3D, buildings with their original swissBUILDINGS3D faces, exactly as in
-+                        the 3D view – in the positive and in the mould. The mould is mirrored and has a rim: pour into
++                        terrain from swissALTI3D, buildings from swissBUILDINGS3D at the chosen detail (exact roof
++                        shapes, with or without roof overhangs) – in the positive and in the mould. The mould is mirrored and has a rim: pour into
 +                        it and turn the cast over.
                      </div>
                  </div>
@@ -1422,7 +2902,7 @@ index 6b8f66e..237372f 100644
              <summary>Light &amp; atmosphere</summary>
              <div class="fold-body">
                  <div class="ctrl">
-@@ -447,7 +593,7 @@
+@@ -447,7 +696,7 @@
              </div>
          </details>
  
@@ -1431,7 +2911,7 @@ index 6b8f66e..237372f 100644
              <summary>Render image</summary>
              <div class="fold-body">
                  <div class="ctrl">
-@@ -473,7 +619,7 @@
+@@ -473,7 +722,7 @@
              </div>
          </details>
  
@@ -1440,7 +2920,7 @@ index 6b8f66e..237372f 100644
              <summary>Appearance</summary>
              <div class="fold-body">
  
-@@ -553,7 +699,7 @@
+@@ -553,7 +802,7 @@
              </div>
          </details>
  
@@ -1449,7 +2929,7 @@ index 6b8f66e..237372f 100644
              <summary>Navigation</summary>
              <div class="fold-body">
                  <div class="ctrl">
-@@ -566,7 +712,7 @@
+@@ -566,7 +815,7 @@
              </div>
          </details>
  
@@ -1458,7 +2938,7 @@ index 6b8f66e..237372f 100644
              <summary>Sections</summary>
              <div class="fold-body">
                  <div class="section-buttons">
-@@ -578,7 +724,7 @@
+@@ -578,7 +827,7 @@
              </div>
          </details>
  
@@ -1467,11 +2947,12 @@ index 6b8f66e..237372f 100644
              <summary>Export (full resolution)</summary>
              <div class="fold-body">
                  <p class="hint">Reads every point of the COPC file, not just what is in view. Output is an uncompressed LAS 1.4 file (point format 7, with RGB) in LV95.</p>
-@@ -690,6 +836,8 @@
+@@ -690,6 +939,9 @@
  <script src="./export.js"></script>
  <script src="./atmosphere.js"></script>
  <script src="./trees.js"></script>
 +<script src="./parcels.js"></script>
++<script src="./design.js"></script>
 +<script src="./hydro.js"></script>
  <script src="./buildings3d.js"></script>
  <script src="./surfaces.js"></script>
@@ -2386,7 +3867,7 @@ index 0000000..eaf2778
 +    };
 +})();
 diff --git a/print.js b/print.js
-index 2de3707..264f3b0 100644
+index 2de3707..b28572b 100644
 --- a/print.js
 +++ b/print.js
 @@ -9,9 +9,23 @@
@@ -2416,7 +3897,7 @@ index 2de3707..264f3b0 100644
   */
  
  (function () {
-@@ -28,49 +42,229 @@
+@@ -28,49 +42,258 @@
       * mm. Returns triangles (Float32Array, 9 numbers each), outward facing.
       */
      function solid(nx, ny, step, top) {
@@ -2566,13 +4047,42 @@ index 2de3707..264f3b0 100644
 +        const pts = new Map(), edges = new Map();
 +
 +        const vid = (x, y, z) => { const k = `${q(x)},${q(y)},${q(z)}`; if (!pts.has(k)) pts.set(k, [x, y, z]); return k; };
++
++        // shells first: buildings that touch (row houses: shared wall) must not
++        // cancel each other's open edges. Faces join across edges shared by
++        // exactly two faces, except back-to-back coplanar pairs (a shared wall).
++        const faces = [], normals = [];
 +        for (let t = 0; t < out.length; t += 9) {
-+            const ids = [vid(out[t], out[t + 1], out[t + 2]), vid(out[t + 3], out[t + 4], out[t + 5]), vid(out[t + 6], out[t + 7], out[t + 8])];
-+            for (let k = 0; k < 3; k++) {
-+                const a = ids[k], b = ids[(k + 1) % 3], rev = `${b}|${a}`;
-+                if (edges.has(rev)) edges.delete(rev); else edges.set(`${a}|${b}`, [a, b]);
-+            }
++            faces.push([vid(out[t], out[t + 1], out[t + 2]), vid(out[t + 3], out[t + 4], out[t + 5]), vid(out[t + 6], out[t + 7], out[t + 8])]);
++            const ux = out[t + 3] - out[t], uy = out[t + 4] - out[t + 1], uz = out[t + 5] - out[t + 2];
++            const vx = out[t + 6] - out[t], vy = out[t + 7] - out[t + 1], vz = out[t + 8] - out[t + 2];
++            const n = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx], L = Math.hypot(...n) || 1;
++            normals.push(n.map(c => c / L));
 +        }
++        const undirected = new Map();
++        faces.forEach((f, fi) => {
++            for (let k = 0; k < 3; k++) {
++                const a = f[k], b = f[(k + 1) % 3], key = a < b ? `${a}|${b}` : `${b}|${a}`;
++                const l = undirected.get(key);
++                if (l) l.push(fi); else undirected.set(key, [fi]);
++            }
++        });
++        const parent = faces.map((_, i) => i);
++        const find = i => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
++        for (const l of undirected.values()) {
++            if (l.length !== 2) continue;
++            const A = normals[l[0]], B = normals[l[1]];
++            if (A[0] * B[0] + A[1] * B[1] + A[2] * B[2] < -0.999) continue;      // back to back: two buildings
++            parent[find(l[0])] = find(l[1]);
++        }
++        faces.forEach((f, fi) => {
++            const sh = find(fi);
++            for (let k = 0; k < 3; k++) {
++                const a = f[k], b = f[(k + 1) % 3];
++                const rev = `${sh}#${b}|${a}`;
++                if (edges.has(rev)) edges.delete(rev); else edges.set(`${sh}#${a}|${b}`, [a, b, sh]);
++            }
++        });
 +
 +        const planes = [
 +            { on: p => Math.abs(p[0]) < eps, uv: p => [p[1], p[2]], n: [-1, 0, 0] },
@@ -2584,10 +4094,11 @@ index 2de3707..264f3b0 100644
 +        for (const plane of planes) {
 +            // open edges in this plane; the cap runs along them in reverse
 +            const next = new Map();
-+            for (const [a, b] of edges.values()) {
-+                if (plane.on(pts.get(a)) && plane.on(pts.get(b))) next.set(b, a);
++            for (const [a, b, sh] of edges.values()) {
++                if (plane.on(pts.get(a)) && plane.on(pts.get(b))) next.set(`${sh}#${b}`, `${sh}#${a}`);   // per shell
 +            }
-+
+ 
+-        return new Float32Array(tris);
 +            while (next.size) {
 +                const start = next.keys().next().value;
 +                const loop = [];
@@ -2600,7 +4111,7 @@ index 2de3707..264f3b0 100644
 +                }
 +                if (cur !== start || loop.length < 3) continue;     // not a closed loop: leave it
 +
-+                const P3 = loop.map(k => pts.get(k));
++                const P3 = loop.map(k => pts.get(k.slice(k.indexOf("#") + 1)));
 +                for (const [a, b, c] of earClip(P3.map(plane.uv))) {
 +                    const A = P3[a];
 +                    let B = P3[b], C = P3[c];
@@ -2613,8 +4124,7 @@ index 2de3707..264f3b0 100644
 +            }
 +        }
 +    }
- 
--        return new Float32Array(tris);
++
 +    /* Ear clipping of a simple polygon (2D); returns index triples. */
 +    function earClip(poly) {
 +        const n = poly.length;
@@ -2671,7 +4181,7 @@ index 2de3707..264f3b0 100644
      }
  
      /*
-@@ -89,7 +283,8 @@
+@@ -89,7 +312,8 @@
          if (!negative) {
              return {
                  triangles: solid(nx, ny, step, (i, j) => base + (z[j * nx + i] - lo) * exaggeration * mm),
@@ -2681,7 +4191,7 @@ index 2de3707..264f3b0 100644
              };
          }
  
-@@ -108,6 +303,237 @@
+@@ -108,6 +332,237 @@
          return { triangles: solid(NX, NY, step, top), size: [(NX - 1) * step, (NY - 1) * step, rimTop] };
      }
  
@@ -2919,7 +4429,7 @@ index 2de3707..264f3b0 100644
      /* ============================================================
         Binary STL
         ============================================================ */
-@@ -213,17 +639,45 @@
+@@ -213,17 +668,45 @@
          }
      }
  
@@ -2965,7 +4475,7 @@ index 2de3707..264f3b0 100644
              try { return viewer.scene.view.getPivot().z; } catch (error) { return 0; }
          };
  
-@@ -258,7 +712,8 @@
+@@ -258,7 +741,8 @@
          const b = bounds();
          const tiles = (Math.floor((b.maxE - 1e-6) / 1000) - Math.floor(b.minE / 1000) + 1) * (Math.floor((b.maxN - 1e-6) / 1000) - Math.floor(b.minN / 1000) + 1);
          box.textContent = `Print size: ${Math.round(area.w * 1000 / scale)} × ${Math.round(area.h * 1000 / scale)} mm ` +
@@ -2975,7 +4485,7 @@ index 2de3707..264f3b0 100644
      }
  
      function update() {
-@@ -276,10 +731,34 @@
+@@ -276,10 +760,34 @@
              scale: Number(el("print-scale")?.value || 2000),
              exaggeration: Number(el("print-exag")?.value || 1),
              base: Number(el("print-base")?.value || 5),
@@ -3011,7 +4521,7 @@ index 2de3707..264f3b0 100644
      let busy = false;
  
      async function exportPrint(withBuildings, negative) {
-@@ -292,43 +771,90 @@
+@@ -292,43 +800,91 @@
          const b = bounds();
  
          try {
@@ -3039,8 +4549,10 @@ index 2de3707..264f3b0 100644
 +            let B = null, shift = 0, buildingNote = "", wasm = null;
              if (withBuildings) {
 -                const B = await window.swissBuildings3D.loadBuildings({
+-                    area: b, terrainAt: (e, n) => terrain.at(e, n), onProgress: text => setStatus(text)
 +                B = await window.swissBuildings3D.loadBuildings({
-                     area: b, terrainAt: (e, n) => terrain.at(e, n), onProgress: text => setStatus(text)
++                    area: b, terrainAt: (e, n) => terrain.at(e, n), onProgress: text => setStatus(text),
++                    lod: el("print-lod")?.value || "flush"
                  });
 -
                  // LiDAR-checked offset from the surfaces, if available
@@ -3076,7 +4588,7 @@ index 2de3707..264f3b0 100644
 +                        scale: o.scale, exaggeration: o.exaggeration, base: o.base, negative
 +                    });
 +                    result = r;
-+                    buildingNote = `, ${r.solids.toLocaleString()} buildings with their original faces` +
++                    buildingNote = `, ${r.solids.toLocaleString()} buildings (${window.swissBuildings3D.LOD_LABELS[B.lod] || "LOD2"})` +
 +                        (r.open ? `, ${r.open} not closed in the source (${negative ? "rasterised at 0.25 m" : "added as separate shells"})` : "");
 +                } catch (error) {
 +                    console.warn("[print] exact model failed, falling back:", error);
@@ -3121,7 +4633,7 @@ index 2de3707..264f3b0 100644
              const label = `${withBuildings ? "terrain+buildings" : "terrain"}_${negative ? "negative-mould" : "positive"}_1-${o.scale}` +
                  (o.exaggeration !== 1 ? `_x${o.exaggeration}` : "");
  
-@@ -343,7 +869,7 @@
+@@ -343,7 +899,7 @@
              window.usageCounter?.hit("downloads");
              setStatus(
                  `STL saved: ${result.size.map(v => Math.round(v)).join(" × ")} mm, ` +
@@ -3130,7 +4642,7 @@ index 2de3707..264f3b0 100644
                  (terrain.missing ? ` – ${terrain.missing} tile(s) without terrain` : "") +
                  (negative ? " (mould: mirrored, pour and turn over)." : ".")
              );
-@@ -390,5 +916,5 @@
+@@ -390,5 +946,5 @@
          el("surf-build")?.addEventListener("click", () => setTimeout(() => { if (!Number.isFinite(area.cE)) defaultArea(); syncInputs(); update(); }, 1500));
      });
  
@@ -3138,10 +4650,10 @@ index 2de3707..264f3b0 100644
 +    window.swissPrint = { printSolid, solid, stl, area, buildingTriangles, terrainCell, earClip, loadManifold, exactModel, splitShells, solidIndexed, manifoldTriangles };
  })();
 diff --git a/style.css b/style.css
-index 31befe6..4c66ed2 100644
+index 31befe6..d8f8e10 100644
 --- a/style.css
 +++ b/style.css
-@@ -498,3 +498,12 @@ output { float: right; color: #c4c4c4; font-variant-numeric: tabular-nums; }
+@@ -498,3 +498,19 @@ output { float: right; color: #c4c4c4; font-variant-numeric: tabular-nums; }
  @media (prefers-reduced-motion: reduce) {
      * { transition: none !important; }
  }
@@ -3154,3 +4666,25 @@ index 31befe6..4c66ed2 100644
 +.parcels-row { display: flex; align-items: baseline; gap: 8px; margin: 0; padding: 5px 2px; border-bottom: 1px solid var(--line); font-size: 12px; cursor: pointer; }
 +.parcels-row:hover { background: var(--field); }
 +.parcels-row span { overflow-wrap: anywhere; }
++
++/* Water: pond table */
++.hydro-table-wrap { max-height: 220px; overflow: auto; margin: 6px 0 10px; border-top: 1px solid var(--line); }
++.hydro-table { width: 100%; border-collapse: collapse; font-size: 11px; font-variant-numeric: tabular-nums; }
++.hydro-table th { position: sticky; top: 0; background: var(--field); text-align: right; padding: 4px 5px; font-weight: 600; }
++.hydro-table td { text-align: right; padding: 3px 5px; border-bottom: 1px solid var(--line); }
++.hydro-table th:first-child, .hydro-table td:first-child { text-align: left; }
+diff --git a/surfaces.js b/surfaces.js
+index 98e3bed..afd64bd 100644
+--- a/surfaces.js
++++ b/surfaces.js
+@@ -748,8 +748,10 @@
+                 try {
+                     sb3d = await window.swissBuildings3D.loadBuildings({
+                         area, terrainAt,
++                        lod: el("surf-lod")?.value || "lod2",
+                         onProgress: text => setInfo(text)
+                     });
++                    if (sb3d.lodNote) sb3dNote = sb3d.lodNote;
+                     if (!sb3d.triangles.length) { sb3dNote = "no swissBUILDINGS3D buildings here"; sb3d = null; }
+                 } catch (error) {
+                     console.warn("[surfaces] swissBUILDINGS3D:", error);

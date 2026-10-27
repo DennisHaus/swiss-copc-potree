@@ -535,6 +535,205 @@
     }
 
     /* ============================================================
+       Level of detail for surfaces, prints and water (derived)
+       ============================================================
+       swisstopo publishes ONE model (swissBUILDINGS3D, LoD2 with roof
+       overhangs). The simpler variants are derived from it per building
+       with exact mesh booleans (manifold-3d, loaded by print.js):
+
+         lod2        as published (roof overhangs, all roof details)
+         flush       LoD2 without overhangs: the building cut back to its
+                     walls (real roof shapes, nothing sticks out)
+
+       Wall outline: the solid is sliced at several heights between its base
+       and the lowest underside of an overhang (soffit), and the slices are
+       united – also right on slopes. Buildings that are not closed solids
+       in the source stay as published.
+    */
+
+    const LOD_LABELS = {
+        lod2: "LOD2 as published",
+        flush: "LOD2 without roof overhangs"
+    };
+
+    /* triangle soup -> indexed shells, faces joined across edges shared by exactly two faces */
+    function splitShells(T) {
+        const q = v => Math.round(v * 1e4);
+        const ids = new Map(), verts = [];
+        const vid = (x, y, z) => {
+            const k = `${q(x)},${q(y)},${q(z)}`;
+            let id = ids.get(k);
+            if (id === undefined) { id = verts.length / 3; ids.set(k, id); verts.push(x, y, z); }
+            return id;
+        };
+        const faces = [];
+        for (let t = 0; t + 8 < T.length; t += 9) {
+            const f = [vid(T[t], T[t + 1], T[t + 2]), vid(T[t + 3], T[t + 4], T[t + 5]), vid(T[t + 6], T[t + 7], T[t + 8])];
+            if (f[0] !== f[1] && f[1] !== f[2] && f[0] !== f[2]) faces.push(f);
+        }
+        const edgeFaces = new Map();
+        faces.forEach((f, fi) => {
+            for (let k = 0; k < 3; k++) {
+                const a = f[k], b = f[(k + 1) % 3], key = a < b ? `${a}|${b}` : `${b}|${a}`;
+                const l = edgeFaces.get(key);
+                if (l) l.push(fi); else edgeFaces.set(key, [fi]);
+            }
+        });
+        const parent = faces.map((_, i) => i);
+        const find = i => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
+        for (const l of edgeFaces.values()) if (l.length === 2) parent[find(l[0])] = find(l[1]);
+        const groups = new Map();
+        faces.forEach((f, fi) => { const r = find(fi); const g = groups.get(r); if (g) g.push(f); else groups.set(r, [f]); });
+
+        return [...groups.values()].map(group => {
+            const local = new Map(), vert = [], tri = [];
+            const box = [Infinity, Infinity, -Infinity, -Infinity];
+            for (const f of group) for (const v of f) {
+                let id = local.get(v);
+                if (id === undefined) {
+                    id = vert.length / 3; local.set(v, id);
+                    const x = verts[v * 3], y = verts[v * 3 + 1];
+                    vert.push(x, y, verts[v * 3 + 2]);
+                    if (x < box[0]) box[0] = x; if (y < box[1]) box[1] = y; if (x > box[2]) box[2] = x; if (y > box[3]) box[3] = y;
+                }
+                tri.push(id);
+            }
+            return { vert: Float32Array.from(vert), tri: Uint32Array.from(tri), box };
+        });
+    }
+
+    function toManifold(wasm, { vert, tri }) {
+        try {
+            const mesh = new wasm.Mesh({ numProp: 3, vertProperties: vert, triVerts: tri });
+            mesh.merge();
+            const m = new wasm.Manifold(mesh);
+            if (m.isEmpty()) { m.delete?.(); return null; }
+            return m;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function soupOf(m) {
+        const mesh = m.getMesh(), P = mesh.vertProperties, np = mesh.numProp, V = mesh.triVerts;
+        const out = new Float32Array(V.length * 3);
+        for (let i = 0; i < V.length; i++) { out[i * 3] = P[V[i] * np]; out[i * 3 + 1] = P[V[i] * np + 1]; out[i * 3 + 2] = P[V[i] * np + 2]; }
+        return out;
+    }
+
+    function shellSoup({ vert, tri }) {
+        const out = new Float32Array(tri.length * 3);
+        for (let i = 0; i < tri.length; i++) out.set(vert.subarray(tri[i] * 3, tri[i] * 3 + 3), i * 3);
+        return out;
+    }
+
+    /* shells -> buildings: a shell joins a group whose outline it overlaps by >= half */
+    function groupShells(shells) {
+        const parent = shells.map((_, i) => i);
+        const find = i => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
+        const order = shells.map((s, i) => i).sort((a, b) => shells[a].box[0] - shells[b].box[0]);
+        const area = b => Math.max(1e-6, (b[2] - b[0]) * (b[3] - b[1]));
+        for (let x = 0; x < order.length; x++) {
+            const A = shells[order[x]].box;
+            for (let y = x + 1; y < order.length; y++) {
+                const B = shells[order[y]].box;
+                if (B[0] > A[2]) break;
+                const w = Math.min(A[2], B[2]) - Math.max(A[0], B[0]), h = Math.min(A[3], B[3]) - Math.max(A[1], B[1]);
+                if (w <= 0 || h <= 0) continue;
+                if (w * h >= 0.5 * Math.min(area(A), area(B))) parent[find(order[x])] = find(order[y]);
+            }
+        }
+        const groups = new Map();
+        shells.forEach((s, i) => { const r = find(i); const g = groups.get(r); if (g) g.push(s); else groups.set(r, [s]); });
+        return [...groups.values()];
+    }
+
+    /* lowest underside of an overhang (down-facing face clearly above the base) */
+    function soffitHeight(shells, zMin) {
+        let s = Infinity;
+        for (const { vert: V, tri: T } of shells) {
+            for (let k = 0; k < T.length; k += 3) {
+                const a = T[k] * 3, b = T[k + 1] * 3, c = T[k + 2] * 3;
+                const ux = V[b] - V[a], uy = V[b + 1] - V[a + 1], vx = V[c] - V[a], vy = V[c + 1] - V[a + 1];
+                const nz = ux * vy - uy * vx;
+                const len = Math.hypot(
+                    (V[b + 1] - V[a + 1]) * (V[c + 2] - V[a + 2]) - (V[b + 2] - V[a + 2]) * (V[c + 1] - V[a + 1]),
+                    (V[b + 2] - V[a + 2]) * (V[c] - V[a]) - (V[b] - V[a]) * (V[c + 2] - V[a + 2]), nz) || 1;
+                if (nz / len > -0.5) continue;                                   // not facing down
+                const z = Math.min(V[a + 2], V[b + 2], V[c + 2]);
+                if (z > zMin + 1.0 && z < s) s = z;
+            }
+        }
+        return s;
+    }
+
+    /*
+     * T: LV95 triangles (Float64Array). Returns { triangles, note }.
+     */
+    async function simplifyBuildings(T, lod, onProgress) {
+        if (lod !== "flush" || !T.length) return { triangles: T, note: "" };
+        if (!window.swissPrint?.loadManifold) return { triangles: T, note: "LOD: geometry library not available – as published" };
+        let wasm;
+        try { wasm = await window.swissPrint.loadManifold(); } catch (error) {
+            return { triangles: T, note: `LOD: geometry library could not be loaded – as published` };
+        }
+
+        // local frame (manifold works in 32-bit floats)
+        let oE = Infinity, oN = Infinity, oZ = Infinity;
+        for (let k = 0; k < T.length; k += 3) { if (T[k] < oE) oE = T[k]; if (T[k + 1] < oN) oN = T[k + 1]; if (T[k + 2] < oZ) oZ = T[k + 2]; }
+        const local = new Float32Array(T.length);
+        for (let k = 0; k < T.length; k += 3) { local[k] = T[k] - oE; local[k + 1] = T[k + 1] - oN; local[k + 2] = T[k + 2] - oZ; }
+
+        const groups = groupShells(splitShells(local));
+        const parts = [];
+        let changed = 0, kept = 0, n = 0;
+        const free = list => list.forEach(m => m?.delete?.());
+
+        for (const shells of groups) {
+            if (++n % 200 === 0) { onProgress?.(`Simplifying buildings ${n}/${groups.length}…`); await new Promise(r => setTimeout(r, 0)); }
+            const closed = [], open = [];
+            for (const s of shells) { const m = toManifold(wasm, s); if (m) closed.push(m); else open.push(s); }
+            for (const s of open) parts.push(shellSoup(s));
+            if (!closed.length) { kept++; continue; }
+
+            const M = closed.length === 1 ? closed[0] : wasm.Manifold.union(closed);
+            const box = M.boundingBox(), zMin = box.min[2], zMax = box.max[2];
+            const top = Math.min(soffitHeight(shells, zMin), zMax) - 0.05;
+            const levels = [];
+            for (let z = zMin + 0.5; z < top && levels.length < 10; z += 1.5) levels.push(z);
+            if (!levels.length) levels.push(Math.min(zMin + 0.5, (zMin + zMax) / 2));
+
+            const cuts = levels.map(z => M.slice(z));
+            const fp = cuts.length === 1 ? cuts[0] : wasm.CrossSection.union(cuts);
+            const area = fp.area();
+            if (!(area > 0.5)) {
+                parts.push(soupOf(M)); kept++;
+                free([...cuts, ...(closed.length > 1 ? closed : []), M]);
+                continue;
+            }
+
+            // the building cut back to its walls
+            const prism = fp.extrude(zMax - zMin + 2).translate([0, 0, zMin - 1]);
+            const R = M.intersect(prism);
+            parts.push(soupOf(R));
+            changed++;
+            free([...cuts, ...(cuts.length > 1 ? [fp] : []), ...(closed.length > 1 ? closed : []), M, prism, R]);
+        }
+
+        let total = 0;
+        for (const p of parts) total += p.length;
+        const out = new Float64Array(total);
+        let o = 0;
+        for (const p of parts) for (let k = 0; k < p.length; k += 3) {
+            out[o++] = p[k] + oE; out[o++] = p[k + 1] + oN; out[o++] = p[k + 2] + oZ;
+        }
+        return {
+            triangles: out,
+            note: `${LOD_LABELS[lod]}: ${changed} buildings` + (kept ? `, ${kept} not closed in the source (as published)` : "")
+        };
+    }
+
+    /* ============================================================
        Public: buildings over an LV95 area
        ============================================================ */
 
@@ -542,7 +741,7 @@
      * Returns { triangles: Float64Array [E, N, h, ...] in LV95, tiles, failed }.
      * terrainAt(e, n) aligns the heights (per tile) to the terrain.
      */
-    async function loadBuildings({ area, terrainAt, onProgress, tilesetUrl = TILESET }) {
+    async function loadBuildings({ area, terrainAt, onProgress, tilesetUrl = TILESET, lod = "lod2" }) {
         const box = wgsBox(area);
         const contents = await collectContents(tilesetUrl, box, (v, f) => onProgress?.(`Finding tiles… ${f}`));
 
@@ -610,12 +809,21 @@
             throw new Error(`swissBUILDINGS3D tiles could not be read${lastError ? ` (${lastError.message})` : ""}`);
         }
 
-        return { triangles: Float64Array.from(triangles), tiles: contents.length, failed, offset };
+        let result = Float64Array.from(triangles), lodNote = "";
+        if (lod && lod !== "lod2") {
+            onProgress?.("Simplifying buildings…");
+            const r = await simplifyBuildings(result, lod, onProgress);
+            result = r.triangles; lodNote = r.note;
+        }
+
+        return { triangles: result, tiles: contents.length, failed, offset, lod, lodNote };
     }
 
     window.swissBuildings3D = {
         loadBuildings,
+        simplifyBuildings,
+        LOD_LABELS,
         // for tests
-        _internal: { heightOffset, geodeticToEcef, ecefToGeodetic, parseB3dm, parseGlb, gltfTriangles, decodeDraco, mul, apply, Y_UP_TO_Z_UP, collectContents }
+        _internal: { splitShells, groupShells, soffitHeight, heightOffset, geodeticToEcef, ecefToGeodetic, parseB3dm, parseGlb, gltfTriangles, decodeDraco, mul, apply, Y_UP_TO_Z_UP, collectContents }
     };
 })();

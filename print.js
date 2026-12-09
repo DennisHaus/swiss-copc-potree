@@ -164,13 +164,42 @@
         const pts = new Map(), edges = new Map();
 
         const vid = (x, y, z) => { const k = `${q(x)},${q(y)},${q(z)}`; if (!pts.has(k)) pts.set(k, [x, y, z]); return k; };
+
+        // shells first: buildings that touch (row houses: shared wall) must not
+        // cancel each other's open edges. Faces join across edges shared by
+        // exactly two faces, except back-to-back coplanar pairs (a shared wall).
+        const faces = [], normals = [];
         for (let t = 0; t < out.length; t += 9) {
-            const ids = [vid(out[t], out[t + 1], out[t + 2]), vid(out[t + 3], out[t + 4], out[t + 5]), vid(out[t + 6], out[t + 7], out[t + 8])];
-            for (let k = 0; k < 3; k++) {
-                const a = ids[k], b = ids[(k + 1) % 3], rev = `${b}|${a}`;
-                if (edges.has(rev)) edges.delete(rev); else edges.set(`${a}|${b}`, [a, b]);
-            }
+            faces.push([vid(out[t], out[t + 1], out[t + 2]), vid(out[t + 3], out[t + 4], out[t + 5]), vid(out[t + 6], out[t + 7], out[t + 8])]);
+            const ux = out[t + 3] - out[t], uy = out[t + 4] - out[t + 1], uz = out[t + 5] - out[t + 2];
+            const vx = out[t + 6] - out[t], vy = out[t + 7] - out[t + 1], vz = out[t + 8] - out[t + 2];
+            const n = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx], L = Math.hypot(...n) || 1;
+            normals.push(n.map(c => c / L));
         }
+        const undirected = new Map();
+        faces.forEach((f, fi) => {
+            for (let k = 0; k < 3; k++) {
+                const a = f[k], b = f[(k + 1) % 3], key = a < b ? `${a}|${b}` : `${b}|${a}`;
+                const l = undirected.get(key);
+                if (l) l.push(fi); else undirected.set(key, [fi]);
+            }
+        });
+        const parent = faces.map((_, i) => i);
+        const find = i => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
+        for (const l of undirected.values()) {
+            if (l.length !== 2) continue;
+            const A = normals[l[0]], B = normals[l[1]];
+            if (A[0] * B[0] + A[1] * B[1] + A[2] * B[2] < -0.999) continue;      // back to back: two buildings
+            parent[find(l[0])] = find(l[1]);
+        }
+        faces.forEach((f, fi) => {
+            const sh = find(fi);
+            for (let k = 0; k < 3; k++) {
+                const a = f[k], b = f[(k + 1) % 3];
+                const rev = `${sh}#${b}|${a}`;
+                if (edges.has(rev)) edges.delete(rev); else edges.set(`${sh}#${a}|${b}`, [a, b, sh]);
+            }
+        });
 
         const planes = [
             { on: p => Math.abs(p[0]) < eps, uv: p => [p[1], p[2]], n: [-1, 0, 0] },
@@ -182,8 +211,8 @@
         for (const plane of planes) {
             // open edges in this plane; the cap runs along them in reverse
             const next = new Map();
-            for (const [a, b] of edges.values()) {
-                if (plane.on(pts.get(a)) && plane.on(pts.get(b))) next.set(b, a);
+            for (const [a, b, sh] of edges.values()) {
+                if (plane.on(pts.get(a)) && plane.on(pts.get(b))) next.set(`${sh}#${b}`, `${sh}#${a}`);   // per shell
             }
 
             while (next.size) {
@@ -198,7 +227,7 @@
                 }
                 if (cur !== start || loop.length < 3) continue;     // not a closed loop: leave it
 
-                const P3 = loop.map(k => pts.get(k));
+                const P3 = loop.map(k => pts.get(k.slice(k.indexOf("#") + 1)));
                 for (const [a, b, c] of earClip(P3.map(plane.uv))) {
                     const A = P3[a];
                     let B = P3[b], C = P3[c];
@@ -792,7 +821,8 @@
             let B = null, shift = 0, buildingNote = "", wasm = null;
             if (withBuildings) {
                 B = await window.swissBuildings3D.loadBuildings({
-                    area: b, terrainAt: (e, n) => terrain.at(e, n), onProgress: text => setStatus(text)
+                    area: b, terrainAt: (e, n) => terrain.at(e, n), onProgress: text => setStatus(text),
+                    lod: el("print-lod")?.value || "flush"
                 });
                 // LiDAR-checked offset from the surfaces, if available
                 shift = window.swissSurfaces?.current()?.check?.shift || 0;
@@ -815,7 +845,7 @@
                         scale: o.scale, exaggeration: o.exaggeration, base: o.base, negative
                     });
                     result = r;
-                    buildingNote = `, ${r.solids.toLocaleString()} buildings with their original faces` +
+                    buildingNote = `, ${r.solids.toLocaleString()} buildings (${window.swissBuildings3D.LOD_LABELS[B.lod] || "LOD2"})` +
                         (r.open ? `, ${r.open} not closed in the source (${negative ? "rasterised at 0.25 m" : "added as separate shells"})` : "");
                 } catch (error) {
                     console.warn("[print] exact model failed, falling back:", error);

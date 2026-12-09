@@ -53,7 +53,7 @@
         shadows: true,
         fog: false,
         fogDistance: 1500,
-        sky: true,
+        sky: false,             // off: images get the viewer background (black), not a pale sky
         vignette: false,
         dof: false,
         dofFocus: 0.6,          // sharp band position, 0 = top, 1 = bottom of the image
@@ -216,7 +216,8 @@
             p = palette(40);
         }
 
-        shared.uFogColor.value.setRGB(...p.horizon);
+        // haze in the sky colour with the sky on, else in the viewer background colour
+        shared.uFogColor.value.setRGB(...(settings.sky ? p.horizon : backgroundRGB()));
         shared.uFogNear.value = settings.fog ? settings.fogDistance * 0.25 : 1e9;
         shared.uFogFar.value = settings.fog ? settings.fogDistance : 2e9;
 
@@ -351,6 +352,16 @@
 
     const css = c => `rgb(${c.map(v => Math.round(Math.min(1, Math.max(0, v)) * 255)).join(",")})`;
 
+    /* the viewer background (Appearance), black for "gradient" */
+    function backgroundRGB() {
+        const sel = document.getElementById("ap-bg")?.value || "#000000";
+        const hex = sel === "custom" ? (document.getElementById("ap-bg-color")?.value || "#000000") : sel;
+        const m = /^#?([0-9a-f]{6})$/i.exec(hex);
+        if (!m || sel === "gradient") return [0, 0, 0];
+        const v = parseInt(m[1], 16);
+        return [(v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255];
+    }
+
     /*
      * Draw the image onto a sky (and add a vignette): image must have a
      * transparent background. camera is used to place the sun glow.
@@ -363,7 +374,11 @@
         const W = out.width, H = out.height;
         const p = palette(sunInfo ? sunInfo.elevation : 40);
 
-        if (settings.sky) {
+        if (!settings.sky) {
+            // no transparency (shows as white in most viewers): the viewer background
+            ctx.fillStyle = css(backgroundRGB());
+            ctx.fillRect(0, 0, W, H);
+        } else {
             const g = ctx.createLinearGradient(0, 0, 0, H);
             g.addColorStop(0, css(p.zenith));
             g.addColorStop(0.62, css(p.horizon));

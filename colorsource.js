@@ -723,20 +723,28 @@ function swissLoadAltiKm(kmE, kmN, gsd) {
  * Terrain sampler for an LV95 area that may cover several km tiles.
  * Returns { at(e, n), tiles, missing }.
  */
-async function swissLoadAltiArea(area, gsd = 2, onProgress) {
+async function swissLoadAltiArea(area, gsd = 2, onProgress, maxTiles = 9) {
     const tiles = [];
     for (let kn = Math.floor(area.minN / 1000); kn <= Math.floor((area.maxN - 1e-6) / 1000); kn++) {
         for (let ke = Math.floor(area.minE / 1000); ke <= Math.floor((area.maxE - 1e-6) / 1000); ke++) tiles.push([ke, kn]);
     }
-    if (tiles.length > 9) throw new Error("area too large (max. 3 × 3 km)");
-
-    const rasters = new Map();
-    let missing = 0, done = 0;
-    for (const [ke, kn] of tiles) {
-        onProgress?.(`Loading terrain ${++done}/${tiles.length}…`);
-        const r = await swissLoadAltiKm(ke, kn, gsd);
-        if (r) rasters.set(`${ke}-${kn}`, r); else missing++;
+    if (tiles.length > maxTiles) {
+        const side = Math.floor(Math.sqrt(maxTiles));
+        throw new Error(`area too large (max. ${side} × ${side} km)`);
     }
+
+    // several tiles at a time (each is a STAC request plus a GeoTIFF)
+    const rasters = new Map();
+    let missing = 0, done = 0, next = 0;
+    const worker = async () => {
+        while (next < tiles.length) {
+            const [ke, kn] = tiles[next++];
+            const r = await swissLoadAltiKm(ke, kn, gsd);
+            if (r) rasters.set(`${ke}-${kn}`, r); else missing++;
+            onProgress?.(`Loading terrain ${++done}/${tiles.length}…`);
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(6, tiles.length) }, worker));
 
     const sample = (r, e, n) => {
         const fx = (e - r.originE) * r.invRes - 0.5, fy = (r.originN - n) * r.invRes - 0.5;

@@ -507,3 +507,14 @@ output { float: right; color: #c4c4c4; font-variant-numeric: tabular-nums; }
 .parcels-row { display: flex; align-items: baseline; gap: 8px; margin: 0; padding: 5px 2px; border-bottom: 1px solid var(--line); font-size: 12px; cursor: pointer; }
 .parcels-row:hover { background: var(--field); }
 .parcels-row span { overflow-wrap: anywhere; }
+
+/* Water: pond table */
+.hydro-table-wrap { max-height: 220px; overflow: auto; margin: 6px 0 10px; border-top: 1px solid var(--line); }
+.hydro-table { width: 100%; border-collapse: collapse; font-size: 11px; font-variant-numeric: tabular-nums; }
+.hydro-table th { position: sticky; top: 0; background: var(--field); text-align: right; padding: 4px 5px; font-weight: 600; }
+.hydro-table td { text-align: right; padding: 3px 5px; border-bottom: 1px solid var(--line); }
+.hydro-table th:first-child, .hydro-table td:first-child { text-align: left; }
+
+/* 9 Export: shortcuts */
+.export-shortcuts .control-label { display: block; margin-top: 10px; }
+.export-shortcuts button { margin: 3px 4px 0 0; }

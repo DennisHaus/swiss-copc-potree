@@ -601,97 +601,255 @@
     }
 
     /* ============================================================
-       EXPORT: OBJ + MTL + PNG
-       ============================================================ */
+       EXPORT: Rhino .3dm, OBJ (one ZIP with MTL + texture), STL
+       ============================================================
+       One file per click (browsers block several downloads in a row).
+       Closed solids (default): the terrain gets walls along the edge and a
+       flat base, swissBUILDINGS3D buildings are cut at the edge and capped,
+       LiDAR buildings get a floor - no open surfaces anywhere.
+       Coordinates: local (LV95 minus origin E/N, heights absolute; origin in
+       the file name and in the Rhino document text) or absolute LV95.
+    */
 
-    function download(name, data, type) {
-        const blob = data instanceof Blob ? data : new Blob([data], { type });
-        const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
-        a.download = name;
-        document.body.appendChild(a);
-        a.click();
-        setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 3000);
+    function exportOptions() {
+        const S = state.surface;
+        const absolute = !!el("surf-abs")?.checked;
+        const origin = absolute ? [0, 0, 0] : [S.origin[0], S.origin[1], 0];
+        return { closed: el("surf-closed")?.checked !== false, absolute, origin };
     }
 
-    async function exportObj() {
+    function baseName(o) {
+        const tile = (typeof swissKmTileId === "function" && swissKmTileId(currentTile)) || "tile";
+        return `surfaces_${tile}_LV95${o.absolute ? "" : `_origin_${o.origin[0]}_${o.origin[1]}`}`;
+    }
+
+    /* bilinear terrain height (LV95) from the surface grid */
+    function groundAt(S, e, n) {
+        const fi = (e - S.minE) / S.cell, fj = (n - S.minN) / S.cell;
+        const i = Math.max(0, Math.min(S.nx - 2, Math.floor(fi))), j = Math.max(0, Math.min(S.ny - 2, Math.floor(fj)));
+        const u = Math.max(0, Math.min(1, fi - i)), v = Math.max(0, Math.min(1, fj - j)), T = S.terrain, k = j * S.nx + i;
+        return (T[k] * (1 - u) + T[k + 1] * u) * (1 - v) + (T[k + S.nx] * (1 - u) + T[k + S.nx + 1] * u) * v;
+    }
+
+    /* local soup (relative to S.origin incl. z) -> LV95 soup */
+    function toLV95(P, origin) {
+        const out = new Float64Array(P.length);
+        for (let k = 0; k < P.length; k += 3) { out[k] = P[k] + origin[0]; out[k + 1] = P[k + 1] + origin[1]; out[k + 2] = P[k + 2] + origin[2]; }
+        return out;
+    }
+
+    function indexedToSoup(m) {
+        const out = new Float64Array(m.index.length * 3);
+        for (let t = 0; t < m.index.length; t++) {
+            const v = m.index[t] * 3;
+            out[t * 3] = m.positions[v]; out[t * 3 + 1] = m.positions[v + 1]; out[t * 3 + 2] = m.positions[v + 2];
+        }
+        return out;
+    }
+
+    function splitByNormal(T) {
+        const roofs = [], walls = [];
+        for (let k = 0; k + 8 < T.length; k += 9) {
+            const ux = T[k + 3] - T[k], uy = T[k + 4] - T[k + 1], uz = T[k + 5] - T[k + 2];
+            const vx = T[k + 6] - T[k], vy = T[k + 7] - T[k + 1], vz = T[k + 8] - T[k + 2];
+            const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+            const L = Math.hypot(nx, ny, nz) || 1;
+            const list = Math.abs(nz / L) > 0.3 ? roofs : walls;
+            for (let q = 0; q < 9; q++) list.push(T[k + q]);
+        }
+        return { roofs: Float64Array.from(roofs), walls: Float64Array.from(walls) };
+    }
+
+    /*
+     * Geometry in LV95 (doubles): terrain { vert, tri } and building meshes
+     * [{ name, kind: "buildings" | "roofs" | "walls", vert, tri }].
+     */
+    function exportGeometry(closed) {
+        const S = state.surface;
+        const X = window.swissExport;
+        let zMin = Infinity;
+        for (const v of S.terrain) if (v < zMin) zMin = v;
+        const baseZ = Math.floor(zMin) - 10;
+
+        const terrain = closed
+            ? X.terrainSolid(S.nx, S.ny, S.minE, S.minN, S.cell, S.terrain, baseZ)
+            : X.terrainSheet(S.nx, S.ny, S.minE, S.minN, S.cell, S.terrain);
+        const buildings = [];
+
+        if (S.sb3d?.triangles?.length) {
+            const T = S.sb3d.triangles;
+            if (closed && window.swissPrint?.buildingTriangles) {
+                const E1 = S.minE + (S.nx - 1) * S.cell, N1 = S.minN + (S.ny - 1) * S.cell;
+                const bt = window.swissPrint.buildingTriangles(T, 0, {
+                    E0: S.minE, N0: S.minN, E1, N1, lo: 0, mm: 1, base: 0, exaggeration: 1,
+                    groundAt: (e, n) => groundAt(S, e, n)
+                });
+                // bt: relative to minE / minN
+                buildings.push({ name: "buildings", kind: "buildings", ...shellsMesh(bt.triangles, S.minE, S.minN) });
+            } else {
+                const { roofs, walls } = splitByNormal(T);
+                buildings.push({ name: "roofs", kind: "roofs", ...X.weld(roofs, 0.002) });
+                buildings.push({ name: "walls", kind: "walls", ...X.weld(walls, 0.002) });
+            }
+        } else if (S.meshes?.roof) {
+            const roofs = toLV95(indexedToSoup(S.meshes.roof), S.origin);
+            const walls = toLV95(indexedToSoup(S.meshes.walls), S.origin);
+            if (closed) {
+                // floor under every roof triangle, at the wall bottoms (terrain - 0.3 m), facing down
+                const floor = new Float64Array(roofs.length);
+                const bottom = (e, n) => {
+                    const i = Math.max(0, Math.min(S.nx - 1, Math.round((e - S.minE) / S.cell)));
+                    const j = Math.max(0, Math.min(S.ny - 1, Math.round((n - S.minN) / S.cell)));
+                    return S.terrain[j * S.nx + i] - 0.3;
+                };
+                for (let k = 0; k < roofs.length; k += 9) {
+                    for (const [dst, src] of [[0, 0], [3, 6], [6, 3]]) {          // reversed
+                        floor[k + dst] = roofs[k + src]; floor[k + dst + 1] = roofs[k + src + 1];
+                        floor[k + dst + 2] = bottom(roofs[k + src], roofs[k + src + 1]);
+                    }
+                }
+                const all = new Float64Array(roofs.length + walls.length + floor.length);
+                all.set(roofs, 0); all.set(walls, roofs.length); all.set(floor, roofs.length + walls.length);
+                // weld first (roof, walls and floor meet exactly), then shells relative to the grid corner
+                const w = X.weld(all, 0.002), rel = new Float64Array(w.tri.length * 3);
+                for (let t = 0; t < w.tri.length; t++) {
+                    const v = w.tri[t] * 3;
+                    rel[t * 3] = w.vert[v] - S.minE; rel[t * 3 + 1] = w.vert[v + 1] - S.minN; rel[t * 3 + 2] = w.vert[v + 2];
+                }
+                buildings.push({ name: "buildings", kind: "buildings", ...shellsMesh(rel, S.minE, S.minN) });
+            } else {
+                buildings.push({ name: "roofs", kind: "roofs", ...X.weld(roofs, 0.002) });
+                buildings.push({ name: "walls", kind: "walls", ...X.weld(walls, 0.002) });
+            }
+        }
+        return { terrain, buildings, baseZ };
+    }
+
+    /*
+     * Soup (coordinates relative to offE / offN, so 32-bit is exact enough)
+     * -> one indexed mesh in which every building is its own closed shell:
+     * row houses touching along a wall or an edge do not share vertices
+     * (no non-manifold edges). Falls back to a plain weld.
+     */
+    function shellsMesh(rel, offE, offN) {
+        const X = window.swissExport;
+        const split = window.swissPrint?.splitShells;
+        if (!split) {
+            const abs = Float64Array.from(rel, (v, k) => v + (k % 3 === 0 ? offE : k % 3 === 1 ? offN : 0));
+            return X.weld(abs, 0.002);
+        }
+        const shells = split(Float32Array.from(rel));
+        let nv = 0, nt = 0;
+        for (const sh of shells) { nv += sh.vert.length; nt += sh.tri.length; }
+        const vert = new Float64Array(nv), tri = new Uint32Array(nt);
+        let ov = 0, ot = 0;
+        for (const sh of shells) {
+            for (let k = 0; k < sh.vert.length; k += 3) {
+                vert[ov + k] = sh.vert[k] + offE; vert[ov + k + 1] = sh.vert[k + 1] + offN; vert[ov + k + 2] = sh.vert[k + 2];
+            }
+            for (let k = 0; k < sh.tri.length; k++) tri[ot + k] = sh.tri[k] + ov / 3;
+            ov += sh.vert.length; ot += sh.tri.length;
+        }
+        return { vert, tri };
+    }
+
+    function textureUV(vert) {
+        const c = state.surface.crop;
+        const uv = new Float32Array(vert.length / 3 * 2);
+        for (let k = 0, t = 0; k < vert.length; k += 3, t += 2) {
+            uv[t] = Math.max(0, Math.min(1, (vert[k] - c.left) / c.widthM));
+            uv[t + 1] = Math.max(0, Math.min(1, 1 - (c.top - vert[k + 1]) / c.heightM));
+        }
+        return uv;
+    }
+
+    async function texturePng() {
+        const c = state.surface.crop;
+        const canvas = document.createElement("canvas");
+        canvas.width = c.width;
+        canvas.height = c.height;
+        canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(c.rgba.buffer.slice(0)), c.width, c.height), 0, 0);
+        return new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+    }
+
+    const EXPORT_COLOURS = { terrain: [232, 229, 222], buildings: [243, 241, 236], roofs: [214, 209, 200], walls: [243, 241, 236] };
+
+    async function exportSurfaces(format) {
         const S = state.surface;
         if (!S) return;
+        const X = window.swissExport;
+        const o = exportOptions();
+        const textured = format !== "stl" && !!S.crop && (el("surf-style")?.value || "white") !== "white";
+        const name = baseName(o);
 
-        const name = `surfaces_${(typeof swissKmTileId === "function" && swissKmTileId(currentTile)) || "tile"}`;
-        const textured = !!S.crop && (el("surf-style")?.value || "white") !== "white";
-        const out = [
-            "# Surfaces from swissSURFACE3D + swissALTI3D (Swiss LiDAR Viewer)",
-            `# Local coordinates. LV95 = local + (${S.origin.join(", ")})`,
-            "# Z is up: in Rhino's OBJ import keep 'Map OBJ Y to Rhino Z' switched OFF.",
-            `mtllib ${name}.mtl`
+        setStatus(`Preparing ${format.toUpperCase()}…`);
+        await new Promise(r => setTimeout(r, 0));
+        // STL is always closed (it is a solid format) and local (32-bit numbers)
+        const g = exportGeometry(format === "stl" ? true : o.closed);
+        const note = `${o.absolute ? "Absolute LV95" : `Local: LV95 = x + ${o.origin[0]}, y + ${o.origin[1]}`}; heights in m a.s.l. (LN02); Z up.`;
+
+        if (format === "stl") {
+            const origin = [S.origin[0], S.origin[1], 0];
+            const parts = [g.terrain, ...g.buildings];
+            const fileName = `${baseName({ absolute: false, origin })}.stl`;
+            X.download(fileName, X.stl(parts, origin, `swiss surfaces, origin ${origin[0]} ${origin[1]}`), "model/stl");
+            setStatus(`STL exported: closed solids, local origin ${origin[0]} / ${origin[1]}, metres.`);
+            return;
+        }
+
+        const tex = `${name}.png`;
+        const meshes = [
+            { name: "terrain", layer: 0, material: textured ? 3 : 0, vert: g.terrain.vert, tri: g.terrain.tri, uv: textured ? textureUV(g.terrain.vert) : null },
+            ...g.buildings.map(b => ({
+                name: b.name, layer: b.kind === "walls" ? 2 : 1,
+                material: textured && b.kind !== "walls" ? 3 : (b.kind === "walls" ? 2 : 1),
+                vert: b.vert, tri: b.tri, uv: textured && b.kind !== "walls" ? textureUV(b.vert) : null
+            }))
         ];
-        const fix = x => x.toFixed(3);
-        let base = 1;
 
-        const write = (label, mesh, mtl, uv) => {
-            if (!mesh.index.length) return;
-            out.push(`o ${label}`, `usemtl ${mtl}`);
-            const P = mesh.positions;
-            for (let p = 0; p < P.length; p += 3) out.push(`v ${fix(P[p])} ${fix(P[p + 1])} ${fix(P[p + 2])}`);
-            if (uv) {
-                const c = S.crop;
-                for (let p = 0; p < P.length; p += 3) {
-                    const u = (P[p] + S.origin[0] - c.left) / c.widthM;
-                    const v = 1 - (c.top - (P[p + 1] + S.origin[1])) / c.heightM;
-                    out.push(`vt ${u.toFixed(5)} ${v.toFixed(5)}`);
-                }
-            }
-            const I = mesh.index;
-            for (let t = 0; t < I.length; t += 3) {
-                const a = I[t] + base, b = I[t + 1] + base, c = I[t + 2] + base;
-                out.push(uv ? `f ${a}/${a} ${b}/${b} ${c}/${c}` : `f ${a} ${b} ${c}`);
-            }
-            base += P.length / 3;
+        if (format === "obj") {
+            const mtl = [
+                "newmtl terrain", `Kd ${EXPORT_COLOURS.terrain.map(v => (v / 255).toFixed(3)).join(" ")}`,
+                "newmtl buildings", `Kd ${EXPORT_COLOURS.roofs.map(v => (v / 255).toFixed(3)).join(" ")}`,
+                "newmtl walls", `Kd ${EXPORT_COLOURS.walls.map(v => (v / 255).toFixed(3)).join(" ")}`
+            ];
+            if (textured) mtl.push("newmtl ortho", "Kd 1 1 1", `map_Kd ${tex}`);
+            const matName = ["terrain", "buildings", "walls", "ortho"];
+            const text = X.obj(meshes.map(m => ({ ...m, material: matName[m.material] })), {
+                offset: o.origin, mtllib: `${name}.mtl`,
+                comment: ["Surfaces from swissALTI3D + swissBUILDINGS3D / LiDAR (Swiss LiDAR Viewer)", note,
+                    "Rhino OBJ import: keep 'Map OBJ Y to Rhino Z' OFF.", o.closed ? "Closed solids: terrain with base, buildings closed at the edge." : "Open surfaces."]
+            });
+            const files = [{ name: `${name}.obj`, data: text }, { name: `${name}.mtl`, data: mtl.join("\n") + "\n" }];
+            if (textured) files.push({ name: tex, data: await texturePng() });
+            setStatus("Packing ZIP…");
+            X.download(`${name}_obj.zip`, await X.zip(files), "application/zip");
+            setStatus(`OBJ exported (one ZIP: OBJ, MTL${textured ? ", texture" : ""}).`);
+            return;
+        }
+
+        // Rhino: offset applied here, the worker writes doubles as given
+        for (const m of meshes) {
+            if (o.origin[0] || o.origin[1]) for (let k = 0; k < m.vert.length; k += 3) { m.vert[k] -= o.origin[0]; m.vert[k + 1] -= o.origin[1]; }
+        }
+        const payload = {
+            strings: { origin_LV95_E: o.origin[0], origin_LV95_N: o.origin[1], coordinates: note, source: "swissALTI3D, swissBUILDINGS3D / swissSURFACE3D © swisstopo" },
+            layers: [{ name: "Terrain", color: EXPORT_COLOURS.terrain }, { name: "Buildings", color: EXPORT_COLOURS.roofs }, { name: "Walls", color: EXPORT_COLOURS.walls }],
+            materials: [
+                { name: "terrain", color: EXPORT_COLOURS.terrain }, { name: "buildings", color: EXPORT_COLOURS.roofs },
+                { name: "walls", color: EXPORT_COLOURS.walls }, { name: "ortho", color: [255, 255, 255], texture: textured ? tex : null }
+            ],
+            meshes
         };
-
-        setStatus("Writing OBJ…");
-        write("terrain", S.meshes.terrain, textured ? "ortho" : "terrain", textured);
-
-        if (S.meshes.buildings) {
-            // split swissBUILDINGS3D faces into roofs (pointing up) and walls
-            const B = S.meshes.buildings.positions, Nn = S.meshes.buildings.normals;
-            const roofs = [], walls = [];
-            for (let i = 0; i < B.length; i += 9) (Math.abs(Nn[i + 2]) > 0.3 ? roofs : walls).push(i);
-            const asMesh = list => {
-                const positions = new Float32Array(list.length * 9);
-                list.forEach((i, t) => positions.set(B.subarray(i, i + 9), t * 9));
-                return { positions, index: Uint32Array.from({ length: list.length * 3 }, (_, k) => k) };
-            };
-            write("roofs", asMesh(roofs), textured ? "ortho" : "roof", textured);
-            write("walls", asMesh(walls), "wall", false);
-        } else {
-            write("roofs", S.meshes.roof, textured ? "ortho" : "roof", textured);
-            write("walls", S.meshes.walls, "wall", false);
-        }
-
-        const mtl = [
-            "newmtl terrain", "Kd 0.91 0.90 0.87",
-            "newmtl roof", "Kd 0.84 0.82 0.78",
-            "newmtl wall", "Kd 0.95 0.94 0.92"
-        ];
-        if (textured) mtl.push("newmtl ortho", "Kd 1 1 1", `map_Kd ${name}.png`);
-
-        download(`${name}.obj`, out.join("\n"), "text/plain");
-        download(`${name}.mtl`, mtl.join("\n"), "text/plain");
-
+        const bytes = await X.rhino3dm(payload, setStatus);
         if (textured) {
-            const c = S.crop;
-            const canvas = document.createElement("canvas");
-            canvas.width = c.width;
-            canvas.height = c.height;
-            canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(c.rgba.buffer.slice(0)), c.width, c.height), 0, 0);
-            const png = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
-            if (png) download(`${name}.png`, png);
+            setStatus("Packing ZIP…");
+            X.download(`${name}_3dm.zip`, await X.zip([{ name: `${name}.3dm`, data: bytes }, { name: tex, data: await texturePng() }]), "application/zip");
+            setStatus("Rhino file exported (ZIP: .3dm + texture in the same folder).");
+        } else {
+            X.download(`${name}.3dm`, bytes, "application/octet-stream");
+            setStatus(`Rhino file exported (${o.closed ? "closed solids" : "open surfaces"}).`);
         }
-
-        window.usageCounter?.hit("downloads");
-        setStatus("Surfaces exported (OBJ, MTL" + (textured ? ", PNG texture" : "") + ").");
     }
 
     /* ============================================================
@@ -748,8 +906,10 @@
                 try {
                     sb3d = await window.swissBuildings3D.loadBuildings({
                         area, terrainAt,
+                        lod: el("surf-lod")?.value || "lod2",
                         onProgress: text => setInfo(text)
                     });
+                    if (sb3d.lodNote) sb3dNote = sb3d.lodNote;
                     if (!sb3d.triangles.length) { sb3dNote = "no swissBUILDINGS3D buildings here"; sb3d = null; }
                 } catch (error) {
                     console.warn("[surfaces] swissBUILDINGS3D:", error);
@@ -827,7 +987,7 @@
                 (S.crop ? `, texture ${S.crop.width} × ${S.crop.height} px` : ", no raster texture (colour the tile with an LV95 raster first)") +
                 ` [${Math.round((performance.now() - t0) / 1000)} s].`
             );
-            if (el("surf-obj")) el("surf-obj").disabled = false;
+            for (const id of ["surf-obj", "surf-3dm", "surf-stl"]) if (el(id)) el(id).disabled = false;
         } catch (error) {
             hideSwissImageProgress();
             console.error("[surfaces]", error);
@@ -843,7 +1003,7 @@
         show();
         makeTexture(null);
         setInfo("");
-        if (el("surf-obj")) el("surf-obj").disabled = true;
+        for (const id of ["surf-obj", "surf-3dm", "surf-stl"]) if (el(id)) el(id).disabled = true;
     }
 
     document.addEventListener("DOMContentLoaded", () => {
@@ -855,7 +1015,12 @@
             setPointsHidden(false);
             if (state.group) setPointsHidden(event.target.checked);
         });
-        el("surf-obj")?.addEventListener("click", () => exportObj().catch(error => setStatus(`Export failed: ${error.message}`)));
+        for (const [id, format] of [["surf-3dm", "3dm"], ["surf-obj", "obj"], ["surf-stl", "stl"]]) {
+            el(id)?.addEventListener("click", () => exportSurfaces(format).catch(error => {
+                console.error("[surfaces] export", error);
+                setStatus(`Export failed: ${error.message}`);
+            }));
+        }
 
         // another tile: remove the old surfaces
         setInterval(() => {
@@ -895,6 +1060,8 @@
         buildSurface, terrainMesh, roofAndWallMeshes, cleanRoofs, rasteriseTriangles, fillGaps, compareWithLidar, view,
         current: () => state.surface,
         terrainAt: (e, n) => state.surface ? terrainAt(state.surface, e, n) : NaN,
-        buildingAt: (e, n) => buildingAt(state.surface, e, n)
+        buildingAt: (e, n) => buildingAt(state.surface, e, n),
+        exportSurfaces,
+        _test: { exportGeometry, setSurface: S => { state.surface = S; } }
     };
 })();

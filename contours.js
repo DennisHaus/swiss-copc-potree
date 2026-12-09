@@ -1,8 +1,8 @@
 /*
- * Swiss LiDAR Viewer - 3.2 Contour lines (Höhenkurven)
+ * Swiss LiDAR Viewer - 3.3 Contour lines (Höhenkurven)
  *
- * From swissALTI3D for the area and resolution set at the top of
- * 3 Topography (window.swissTopo.plan / loadGrid):
+ * From swissALTI3D for the area and resolution set in 3.1 (window.swissTopo
+ * plan / loadGrid); a drawn polygon clips the lines at its outline:
  *
  *   gap          height gap in m (any value > 0), levels on round heights
  *   weights      one line weight, or two: every X-th line is an index
@@ -283,7 +283,7 @@
             if (!T?.plan || !T?.loadGrid) throw new Error("Topography module not loaded.");
             const p = T.plan();
             const o = settings();
-            const key = JSON.stringify([p.minE, p.minN, p.maxE, p.maxN, p.res, o.gap, o.every, o.smoothM, o.minLength, o.lineSmooth]);
+            const key = JSON.stringify([p.minE, p.minN, p.maxE, p.maxN, p.res, o.gap, o.every, o.smoothM, o.minLength, o.lineSmooth, p.polygon || null]);
             if (state.result && key === state.key) return state.result;
             if (p.cells > 30e6) throw new Error(`${(p.cells / 1e6).toFixed(0)} M cells – choose a coarser resolution or a smaller area.`);
 
@@ -360,14 +360,14 @@
         uniform float uOpacity;
         void main() { gl_FragColor = vec4(uColor, uOpacity); }`;
 
-    function material(colour, opacity, widthPx) {
+    function material(colour, opacity, widthPx, onTop) {
         return new THREE.ShaderMaterial({
             uniforms: {
                 uColor: { value: new THREE.Color(colour) }, uOpacity: { value: opacity }, uWidthPx: { value: widthPx },
                 uBias: { value: 0.3 }, uPxPerUnit: { value: 0 }, uPxConst: { value: 0 }
             },
             vertexShader: VERT, fragmentShader: FRAG,
-            transparent: opacity < 1, depthWrite: false, depthTest: true, side: THREE.DoubleSide
+            transparent: opacity < 1, depthWrite: false, depthTest: !onTop, side: THREE.DoubleSide
         });
     }
 
@@ -445,17 +445,35 @@
         const p = state.plan, o = state.opts, [dx, dy] = worldOffset();
         const origin = [p.minE, p.minN];
         const thinPx = 1.2, thickPx = Math.min(5, Math.max(thinPx, thinPx * o.thick / o.thin));
-        const colour = el("cont-colour")?.value || "#ffffff";
+        const colour = el("cont-colour")?.value || "#ff9a1f";
+        // "top": always visible, also through forest canopy and buildings
+        const onTop = (el("cont-depth")?.value || "top") === "top";
         const group = new THREE.Group();
         group.name = "swiss-contours";
         group.position.set(origin[0] + dx, origin[1] + dy, 0);
         const plain = r.lines.filter(l => !l.index), index = r.lines.filter(l => l.index);
-        if (plain.length) { const m = new THREE.Mesh(ribbons(plain, origin), material(colour, 0.9, thinPx)); m.renderOrder = 30; m.frustumCulled = false; group.add(m); }
-        if (index.length) { const m = new THREE.Mesh(ribbons(index, origin), material(colour, 1, thickPx)); m.renderOrder = 31; m.frustumCulled = false; group.add(m); }
+        if (plain.length) { const m = new THREE.Mesh(ribbons(plain, origin), material(colour, 0.9, thinPx, onTop)); m.renderOrder = 30; m.frustumCulled = false; group.add(m); }
+        if (index.length) { const m = new THREE.Mesh(ribbons(index, origin), material(colour, 1, thickPx, onTop)); m.renderOrder = 31; m.frustumCulled = false; group.add(m); }
         group.traverse(m => { if (m.isMesh) m.onBeforeRender = updateBias; });
         state.scene.add(group);
         state.group = group;
         window.ATMO?.invalidate?.();
+    }
+
+    /* camera looks at the lines from the south-east, from above */
+    function zoomTo() {
+        const p = state.plan;
+        if (!p || typeof viewer === "undefined" || !viewer?.scene?.view) return;
+        const r = state.result, [dx, dy] = worldOffset();
+        let zMin = Infinity, zMax = -Infinity;
+        for (const l of r?.lines || []) { if (l.level < zMin) zMin = l.level; if (l.level > zMax) zMax = l.level; }
+        if (!(zMax >= zMin)) { zMin = 500; zMax = 500; }
+        const cx = (p.minE + p.maxE) / 2 + dx, cy = (p.minN + p.maxN) / 2 + dy, cz = (zMin + zMax) / 2;
+        const size = Math.max(p.maxE - p.minE, p.maxN - p.minN);
+        const target = new THREE.Vector3(cx, cy, cz);
+        const pos = new THREE.Vector3(cx + 0.45 * size, cy - 0.75 * size, zMax + 0.7 * size);
+        if (typeof viewer.scene.view.setView === "function") viewer.scene.view.setView(pos, target, 700);
+        else { viewer.scene.view.position.copy(pos); viewer.scene.view.lookAt(target); }
     }
 
     /* ============================================================
@@ -571,7 +589,7 @@
 
     function updateButtons() {
         for (const id of ["cont-run", "cont-3dm", "cont-dxf", "cont-svg", "cont-geojson"]) if (el(id)) el(id).disabled = state.busy;
-        if (el("cont-clear")) el("cont-clear").disabled = state.busy || !state.result;
+        for (const id of ["cont-clear", "cont-zoom"]) if (el(id)) el(id).disabled = state.busy || !state.result;
     }
 
     function run(fn) {
@@ -589,6 +607,8 @@
         for (const id of ["cont-gap", "cont-every", "cont-smooth", "cont-min", "cont-round"]) el(id)?.addEventListener("change", settingsChanged);
         for (const id of ["cont-thin", "cont-thick", "cont-colour"]) el(id)?.addEventListener("change", () => { if (state.result) { state.opts = { ...state.opts, ...pick(settings(), ["thin", "thick"]) }; draw3d(); } });
         el("cont-show")?.addEventListener("change", draw3d);
+        el("cont-depth")?.addEventListener("change", draw3d);
+        el("cont-zoom")?.addEventListener("click", zoomTo);
         // the 3D layer follows the point cloud (its offset decides where it goes)
         setInterval(() => {
             const cloud = typeof currentPointCloud !== "undefined" ? currentPointCloud : null;
@@ -605,5 +625,5 @@
         else init();
     }
 
-    window.swissContours = { generate, state, _test: { trace, smooth, contours, levelsBetween, simplify, chaikin } };
+    window.swissContours = { generate, state, zoomTo, _test: { trace, smooth, contours, levelsBetween, simplify, chaikin } };
 })();

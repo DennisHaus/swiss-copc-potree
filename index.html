@@ -136,6 +136,17 @@
                 </div>
 
                 <p class="hint">Move or zoom the map, then press <em>Find tiles</em> to list the swissSURFACE3D tiles in view.</p>
+
+                <div class="area-tools">
+                    <span class="control-label">Area</span>
+                    <div class="button-row">
+                        <button id="area-draw" type="button">Draw area</button>
+                        <button id="area-zoom" type="button" disabled>Show</button>
+                        <button id="area-tiles" type="button" disabled>Find tiles in it</button>
+                        <button id="area-clear" type="button" disabled>Clear</button>
+                    </div>
+                    <div id="area-info" class="section-info"></div>
+                </div>
             </div>
         </details>
 
@@ -193,870 +204,776 @@
     </aside>
 
     <!-- Right dock: tile, display, appearance, sections, export -->
-    <aside id="dock-right" class="dock">
+    <aside class="dock" id="dock-right">
 
-        <details class="fold">
-            <summary>1 Selected tile</summary>
-            <div class="fold-body">
-                <div id="selected-title">No tile selected</div>
-                <div id="selected-info">Select a tile on the map or in the tile list.</div>
 
-                <div class="selected-actions">
-                    <button id="load-button" type="button" disabled>Load</button>
-                    <button id="unload-button" type="button" disabled>Unload</button>
-                    <button id="download-button" type="button" disabled title="Open the original COPC file URL">Original file</button>
-                </div>
 
-                <details class="subfold">
-                    <summary>1.1 Point attributes</summary>
-                    <div id="attribute-list"><div class="attribute-empty">No point cloud loaded.</div></div>
-                </details>
 
-                <details class="subfold">
-                    <summary>1.2 Tile assets</summary>
-                    <div id="asset-list"></div>
-                </details>
-                            <details class="subfold">
-                <summary>1.3 Navigation</summary>
-                            <div class="fold-body">
-                                <div class="ctrl">
-                                    <button id="nav-projection" type="button">Perspective ✓ (O)</button>
-                                    <div class="section-info">
+
+
+
+
+
+<details class="fold">
+<summary><span class="num">1</span><span class="ttl">Selected tile</span></summary>
+<div class="fold-body">
+<div id="selected-title">No tile selected</div>
+<div id="selected-info">Select a tile on the map or in the tile list.</div>
+<div class="selected-actions">
+<button disabled="" id="load-button" type="button">Load</button>
+<button disabled="" id="unload-button" type="button">Unload</button>
+<button disabled="" id="download-button" title="Open the original COPC file URL" type="button">Original file</button>
+</div>
+<details class="subfold">
+<summary><span class="num">1.1</span><span class="ttl">Point attributes</span></summary>
+<div class="sub-body" id="attribute-list"><div class="attribute-empty">No point cloud loaded.</div></div>
+</details>
+<details class="subfold">
+<summary><span class="num">1.2</span><span class="ttl">Tile assets</span></summary>
+<div class="sub-body" id="asset-list"></div>
+</details>
+<details class="subfold">
+<summary><span class="num">1.3</span><span class="ttl">Navigation</span></summary>
+<div class="fold-body sub-body">
+<div class="ctrl">
+<button id="nav-projection" type="button">Perspective ✓ (O)</button>
+<div class="section-info">
                                         W A S D move · E up · C down · ← → turn · ↑ ↓ tilt · Shift faster ·
                                         O orthographic / perspective. Mouse navigation works as before.
                                     </div>
-                                </div>
-                            </div>
-                        </details>
+</div>
+</div>
+</details>
+</div>
+</details>
 
-            </div>
-        </details>
-
-        <details class="fold">
-            <summary>2 LiDAR Color</summary>
-            <div class="fold-body">
-                <label for="color-mode" class="control-label">Colour points by</label>
-                <select id="color-mode">
-                    <option value="swissimage">Raster (orthophoto / map)</option>
-                    <option value="intensity">Intensity</option>
-                    <option value="classification">Classification</option>
-                    <option value="elevation">Elevation</option>
-                    <option value="return-number">Return number</option>
-                    <option value="number-of-returns">Number of returns</option>
-                    <option value="source-id">Source ID</option>
-                </select>
-
-                <div class="ctrl swiss-source">
-                    <label for="color-source" class="control-label">Raster</label>
-                    <select id="color-source">
-                        <option value="swissimage">SWISSIMAGE 10 cm (current)</option>
-                        <option value="hist1946">SWISSIMAGE HIST 1946</option>
-                        <option value="siegfried">Siegfried map (1870–1949)</option>
-                        <option value="dufour">Dufour map (1845–1939)</option>
-                        <option value="geology">Geological atlas GA25</option>
-                        <option value="geocover">GeoCover (geological vector data)</option>
-                        <option value="geoadmin">Natural hazards, protection forest, other geo.admin.ch layers…</option>
-                        <option value="wms">WMS layer (e.g. cantonal hazard map)…</option>
-                        <option value="local">Own GeoTIFF / TIFF + TFW…</option>
-                    </select>
-
-                    <div id="color-time-row" hidden>
-                        <label for="color-time" class="control-label">Year / edition</label>
-                        <select id="color-time"></select>
-                    </div>
-
-                    <div id="color-geoadmin-row" hidden>
-                        <div class="layer-quick">
-                            <button type="button" data-layer-search="Gefahren">Natural hazards</button>
-                            <button type="button" data-layer-search="Schutzwald">Protection forest</button>
-                            <button type="button" data-layer-search="SilvaProtect">SilvaProtect</button>
-                        </div>
-                        <input id="layer-search" type="search" placeholder="Search geo.admin.ch layers…">
-                        <select id="layer-results" size="6"></select>
-                        <div id="layer-info" class="section-info">
+<details class="fold">
+<summary><span class="num">2</span><span class="ttl">LiDAR Color</span></summary>
+<div class="fold-body">
+<label class="control-label" for="color-mode">Colour points by</label>
+<select id="color-mode">
+<option value="swissimage">Raster (orthophoto / map)</option>
+<option value="intensity">Intensity</option>
+<option value="classification">Classification</option>
+<option value="elevation">Elevation</option>
+<option value="return-number">Return number</option>
+<option value="number-of-returns">Number of returns</option>
+<option value="source-id">Source ID</option>
+</select>
+<div class="ctrl swiss-source">
+<label class="control-label" for="color-source">Raster</label>
+<select id="color-source">
+<option value="swissimage">SWISSIMAGE 10 cm (current)</option>
+<option value="hist1946">SWISSIMAGE HIST 1946</option>
+<option value="siegfried">Siegfried map (1870–1949)</option>
+<option value="dufour">Dufour map (1845–1939)</option>
+<option value="geology">Geological atlas GA25</option>
+<option value="geocover">GeoCover (geological vector data)</option>
+<option value="geoadmin">Natural hazards, protection forest, other geo.admin.ch layers…</option>
+<option value="wms">WMS layer (e.g. cantonal hazard map)…</option>
+<option value="local">Own GeoTIFF / TIFF + TFW…</option>
+</select>
+<div hidden="" id="color-time-row">
+<label class="control-label" for="color-time">Year / edition</label>
+<select id="color-time"></select>
+</div>
+<div hidden="" id="color-geoadmin-row">
+<div class="layer-quick">
+<button data-layer-search="Gefahren" type="button">Natural hazards</button>
+<button data-layer-search="Schutzwald" type="button">Protection forest</button>
+<button data-layer-search="SilvaProtect" type="button">SilvaProtect</button>
+</div>
+<input id="layer-search" placeholder="Search geo.admin.ch layers…" type="search"/>
+<select id="layer-results" size="6"></select>
+<div class="section-info" id="layer-info">
                             Federal layers. Detailed hazard maps are made by the cantons -
                             use "WMS layer" with your canton's geoportal for those.
                         </div>
-                    </div>
-
-                    <div id="color-wms-row" hidden>
-                        <label for="wms-url" class="control-label">WMS URL</label>
-                        <input id="wms-url" type="url" placeholder="https://…/wms">
-                        <label for="wms-layer" class="control-label">Layer name(s)</label>
-                        <input id="wms-layer" type="text" placeholder="layer1,layer2">
-                        <button id="wms-apply" type="button">Load</button>
-                        <div class="section-info">
+</div>
+<div hidden="" id="color-wms-row">
+<label class="control-label" for="wms-url">WMS URL</label>
+<input id="wms-url" placeholder="https://…/wms" type="url"/>
+<label class="control-label" for="wms-layer">Layer name(s)</label>
+<input id="wms-layer" placeholder="layer1,layer2" type="text"/>
+<button id="wms-apply" type="button">Load</button>
+<div class="section-info">
                             Must support EPSG:2056 and allow web apps (CORS). Layer names are listed in
                             the service's GetCapabilities.
                         </div>
-                    </div>
-
-                    <div id="color-local-row" hidden>
-                        <input id="color-file" type="file" accept=".tif,.tiff,.tfw,.tifw,.wld" multiple>
-                        <div id="color-file-info" class="section-info">
+</div>
+<div hidden="" id="color-local-row">
+<input accept=".tif,.tiff,.tfw,.tifw,.wld" id="color-file" multiple="" type="file"/>
+<div class="section-info" id="color-file-info">
                             Pick the .tif (plus its .tfw world file, if it has one). LV95 or LV03.
                         </div>
-                        <div id="color-bands" hidden>
-                            <label class="control-label">Bands → red / green / blue</label>
-                            <select id="band-r"></select>
-                            <select id="band-g"></select>
-                            <select id="band-b"></select>
-                            <label><input id="band-stretch" type="checkbox"> Contrast stretch (2–98 %)</label>
-                        </div>
-                    </div>
-                </div>
+<div hidden="" id="color-bands">
+<label class="control-label">Bands → red / green / blue</label>
+<select id="band-r"></select>
+<select id="band-g"></select>
+<select id="band-b"></select>
+<label><input id="band-stretch" type="checkbox"/> Contrast stretch (2–98 %)</label>
+</div>
+</div>
+</div>
+<div class="ctrl">
+<label><input id="ground-only" type="checkbox"/> Show ground points only (hide all other classes)</label>
+<label><input id="color-occlusion" type="checkbox"/> Neutral colour for walls (not visible from above)</label>
+</div>
+<div class="ctrl swiss-res">
+<label for="swiss-zoom">Raster resolution <output id="swiss-zoom-out"></output></label>
+<input id="swiss-zoom" max="20" min="15" step="1" type="range"/>
+<div class="section-info" id="swiss-zoom-info"></div>
+</div>
+<div class="ctrl swiss-lean">
+<label><input id="lean-auto" type="checkbox"/> Correct building lean (experimental: improves some buildings, can make others worse)</label>
+<button id="lean-estimate" type="button">Estimate again</button>
+<div class="section-info" id="lean-info"></div>
+</div>
+<details class="subfold">
+<summary><span class="num">2.1</span><span class="ttl">Appearance</span></summary>
+<div class="fold-body sub-body">
+<div class="ctrl">
+<label for="ap-budget">Max. points in view <output id="ap-budget-out"></output></label>
+<input id="ap-budget" max="50" min="0.5" step="0.5" type="range"/>
+</div>
+<div class="ctrl">
+<label for="ap-lod">Detail (lower = more points) <output id="ap-lod-out"></output></label>
+<input id="ap-lod" max="100" min="5" step="1" type="range"/>
+</div>
+<div class="ctrl">
+<label for="ap-size">Point size <output id="ap-size-out"></output></label>
+<input id="ap-size" max="8" min="0.1" step="0.1" type="range"/>
+</div>
+<div class="ctrl two">
+<div>
+<label for="ap-sizetype">Size mode</label>
+<select id="ap-sizetype">
+<option value="ADAPTIVE">Adaptive</option>
+<option value="ATTENUATED">Attenuated</option>
+<option value="FIXED">Fixed</option>
+</select>
+</div>
+<div>
+<label for="ap-shape">Shape</label>
+<select id="ap-shape">
+<option value="CIRCLE">Circle</option>
+<option value="SQUARE">Square</option>
+<option value="PARABOLOID">Paraboloid</option>
+</select>
+</div>
+</div>
+<div class="ctrl">
+<label for="ap-opacity">Opacity <output id="ap-opacity-out"></output></label>
+<input id="ap-opacity" max="1" min="0.1" step="0.05" type="range"/>
+</div>
+<div class="ctrl">
+<label for="ap-fov">Field of view <output id="ap-fov-out"></output></label>
+<input id="ap-fov" max="100" min="20" step="1" type="range"/>
+</div>
+<div class="ctrl check">
+<input id="ap-edl" type="checkbox"/>
+<label for="ap-edl">Eye-dome lighting (depth shading)</label>
+</div>
+<div class="ctrl">
+<label for="ap-edl-strength">EDL strength <output id="ap-edl-strength-out"></output></label>
+<input id="ap-edl-strength" max="3" min="0" step="0.1" type="range"/>
+</div>
+<div class="ctrl two">
+<div>
+<label for="ap-bg">Background</label>
+<select id="ap-bg">
+<option value="#000000">Black</option>
+<option value="#1a1a1a">Charcoal</option>
+<option value="#8a9096">Grey</option>
+<option value="#ffffff">White</option>
+<option value="gradient">Gradient</option>
+<option value="custom">Custom…</option>
+</select>
+</div>
+<div>
+<label for="ap-bg-color">Custom colour</label>
+<input id="ap-bg-color" type="color" value="#101418"/>
+</div>
+</div>
+<button class="wide" id="ap-reset" type="button">Reset appearance</button>
+</div>
+</details>
+</div>
+</details>
 
-                <div class="ctrl">
-                    <label><input id="ground-only" type="checkbox"> Show ground points only (hide all other classes)</label>
-                    <label><input id="color-occlusion" type="checkbox"> Neutral colour for walls (not visible from above)</label>
-                </div>
-
-                <div class="ctrl swiss-res">
-                    <label for="swiss-zoom">Raster resolution <output id="swiss-zoom-out"></output></label>
-                    <input id="swiss-zoom" type="range" min="15" max="20" step="1">
-                    <div id="swiss-zoom-info" class="section-info"></div>
-                </div>
-
-                <div class="ctrl swiss-lean">
-                    <label><input id="lean-auto" type="checkbox"> Correct building lean (experimental: improves some buildings, can make others worse)</label>
-                    <button id="lean-estimate" type="button">Estimate again</button>
-                    <div id="lean-info" class="section-info"></div>
-                </div>
-                            <details class="subfold">
-                <summary>2.1 Appearance</summary>
-                            <div class="fold-body">
-
-                                <div class="ctrl">
-                                    <label for="ap-budget">Max. points in view <output id="ap-budget-out"></output></label>
-                                    <input id="ap-budget" type="range" min="0.5" max="50" step="0.5">
-                                </div>
-
-                                <div class="ctrl">
-                                    <label for="ap-lod">Detail (lower = more points) <output id="ap-lod-out"></output></label>
-                                    <input id="ap-lod" type="range" min="5" max="100" step="1">
-                                </div>
-
-                                <div class="ctrl">
-                                    <label for="ap-size">Point size <output id="ap-size-out"></output></label>
-                                    <input id="ap-size" type="range" min="0.1" max="8" step="0.1">
-                                </div>
-
-                                <div class="ctrl two">
-                                    <div>
-                                        <label for="ap-sizetype">Size mode</label>
-                                        <select id="ap-sizetype">
-                                            <option value="ADAPTIVE">Adaptive</option>
-                                            <option value="ATTENUATED">Attenuated</option>
-                                            <option value="FIXED">Fixed</option>
-                                        </select>
-                                    </div>
-                                    <div>
-                                        <label for="ap-shape">Shape</label>
-                                        <select id="ap-shape">
-                                            <option value="CIRCLE">Circle</option>
-                                            <option value="SQUARE">Square</option>
-                                            <option value="PARABOLOID">Paraboloid</option>
-                                        </select>
-                                    </div>
-                                </div>
-
-                                <div class="ctrl">
-                                    <label for="ap-opacity">Opacity <output id="ap-opacity-out"></output></label>
-                                    <input id="ap-opacity" type="range" min="0.1" max="1" step="0.05">
-                                </div>
-
-                                <div class="ctrl">
-                                    <label for="ap-fov">Field of view <output id="ap-fov-out"></output></label>
-                                    <input id="ap-fov" type="range" min="20" max="100" step="1">
-                                </div>
-
-                                <div class="ctrl check">
-                                    <input id="ap-edl" type="checkbox">
-                                    <label for="ap-edl">Eye-dome lighting (depth shading)</label>
-                                </div>
-
-                                <div class="ctrl">
-                                    <label for="ap-edl-strength">EDL strength <output id="ap-edl-strength-out"></output></label>
-                                    <input id="ap-edl-strength" type="range" min="0" max="3" step="0.1">
-                                </div>
-
-                                <div class="ctrl two">
-                                    <div>
-                                        <label for="ap-bg">Background</label>
-                                        <select id="ap-bg">
-                                            <option value="#000000">Black</option>
-                                            <option value="#1a1a1a">Charcoal</option>
-                                            <option value="#8a9096">Grey</option>
-                                            <option value="#ffffff">White</option>
-                                            <option value="gradient">Gradient</option>
-                                            <option value="custom">Custom…</option>
-                                        </select>
-                                    </div>
-                                    <div>
-                                        <label for="ap-bg-color">Custom colour</label>
-                                        <input id="ap-bg-color" type="color" value="#101418">
-                                    </div>
-                                </div>
-
-                                <button id="ap-reset" type="button" class="wide">Reset appearance</button>
-                            </div>
-                        </details>
-
-            </div>
-        </details>
-
-        <details class="fold">
-            <summary>3 Topography</summary>
-            <div class="fold-body">
-                <details class="subfold" id="topo-fold" open>
-                    <summary>Area and resolution</summary>
-                    <p class="hint">For 3.2 Contour lines and 3.3 Terrain download. 3.1 Surfaces always uses the selected tile.</p>
-                    <div class="ctrl">
-                        <label for="topo-extent">Extent</label>
-                        <select id="topo-extent">
-                            <option value="tile" selected>Selected tile (1 × 1 km)</option>
-                            <option value="print">Print area (4 3D Print)</option>
-                            <option value="view">Map view (up to 10 × 10 km)</option>
-                            <option value="model">Own model + 100 m</option>
-                            <option value="custom">Custom (centre and size)</option>
-                        </select>
-                    </div>
-                    <div id="topo-custom" class="ctrl" hidden>
-                        <div class="ctrl two">
-                            <input id="topo-e" type="number" placeholder="Centre E" step="10">
-                            <input id="topo-n" type="number" placeholder="Centre N" step="10">
-                        </div>
-                        <div class="ctrl two">
-                            <input id="topo-w" type="number" placeholder="Width m" min="10" max="10000" step="10" value="1000">
-                            <input id="topo-h" type="number" placeholder="Height m" min="10" max="10000" step="10" value="1000">
-                        </div>
-                    </div>
-                    <div class="ctrl">
-                        <label for="topo-res">Resolution</label>
-                        <select id="topo-res">
-                            <option value="0.5">0.5 m (swissALTI3D native, up to 3 × 3 km)</option>
-                            <option value="1" selected>1 m (up to 3 × 3 km)</option>
-                            <option value="2">2 m</option>
-                            <option value="5">5 m</option>
-                            <option value="10">10 m</option>
-                        </select>
-                    </div>
-                    <div class="ctrl">
-                        <label><input id="topo-abs" type="checkbox"> Absolute LV95 coordinates (Rhino / OBJ / DXF; otherwise a local origin, STL is always local)</label>
-                    </div>
-                </details>
-
-                <details class="subfold">
-                    <summary>3.1 Surfaces</summary>
-                    <div class="ctrl">
-                        <label for="surf-detail" class="control-label">Detail</label>
-                        <select id="surf-detail">
-                            <option value="1" selected>1 m – whole tile</option>
-                            <option value="0.5">0.5 m – 600 m around the view centre</option>
-                        </select>
-                        <label for="surf-buildings" class="control-label">Buildings</label>
-                        <select id="surf-buildings">
-                            <option value="sb3d" selected>swissBUILDINGS3D (clean roofs and walls)</option>
-                            <option value="lidar">From the LiDAR points</option>
-                        </select>
-                        <label for="surf-lod" class="control-label">Building detail (swissBUILDINGS3D)</label>
-                        <select id="surf-lod">
-                            <option value="lod2" selected>LOD2 as published (with roof overhangs)</option>
-                            <option value="flush">LOD2 without roof overhangs</option>
-                        </select>
-                        <label><input id="surf-check-lidar" type="checkbox" checked> Check building heights against LiDAR (slower)</label>
-                        <label><input id="surf-mark-diff" type="checkbox"> Mark roofs that differ from LiDAR by &gt; 1 m (red)</label>
-                        <label for="surf-style" class="control-label">Look</label>
-                        <select id="surf-style">
-                            <option value="white" selected>White massing model</option>
-                            <option value="ortho">Raster texture (orthophoto, map …)</option>
-                        </select>
-                        <label><input id="surf-hide-points" type="checkbox" checked> Hide points</label>
-                        <button id="surf-build" type="button">Build surfaces</button>
-                        <button id="surf-clear" type="button">Remove</button>
-                        <div id="surf-info" class="section-info">
+<details class="fold"><summary><span class="num">3</span><span class="ttl">Topography</span></summary><div class="fold-body"><details class="subfold" id="topo-fold" open=""><summary><span class="num">3.1</span><span class="ttl">Area and resolution</span></summary><div class="sub-body"><p class="hint">Used by 3.3 Contour lines and 3.4 Terrain download. 3.2 Surfaces always uses the selected tile.</p><div class="ctrl">
+<label for="topo-extent">Extent</label>
+<select id="topo-extent">
+<option selected="" value="tile">Selected tile (1 × 1 km)</option>
+<option value="area">Drawn area (polygon, map on the left)</option><option value="print">Print area (7 3D Print)</option>
+<option value="view">Map view (up to 10 × 10 km)</option>
+<option value="model">Own model + 100 m</option>
+<option value="custom">Custom (centre and size)</option>
+</select>
+</div><div class="ctrl" hidden="" id="topo-custom">
+<div class="ctrl two">
+<input id="topo-e" placeholder="Centre E" step="10" type="number"/>
+<input id="topo-n" placeholder="Centre N" step="10" type="number"/>
+</div>
+<div class="ctrl two">
+<input id="topo-w" max="10000" min="10" placeholder="Width m" step="10" type="number" value="1000"/>
+<input id="topo-h" max="10000" min="10" placeholder="Height m" step="10" type="number" value="1000"/>
+</div>
+</div><div class="ctrl">
+<label for="topo-res">Resolution</label>
+<select id="topo-res">
+<option value="0.5">0.5 m (swissALTI3D native, up to 3 × 3 km)</option>
+<option selected="" value="1">1 m (up to 3 × 3 km)</option>
+<option value="2">2 m</option>
+<option value="5">5 m</option>
+<option value="10">10 m</option>
+</select>
+</div><div class="ctrl">
+<label><input id="topo-abs" type="checkbox"/> Absolute LV95 coordinates (Rhino / OBJ / DXF; otherwise a local origin, STL is always local)</label>
+</div></div></details><details class="subfold"><summary><span class="num">3.2</span><span class="ttl">Surfaces</span></summary><div class="sub-body"><div class="ctrl">
+<label class="control-label" for="surf-detail">Detail</label>
+<select id="surf-detail">
+<option selected="" value="1">1 m – whole tile</option>
+<option value="0.5">0.5 m – 600 m around the view centre</option>
+</select>
+<label class="control-label" for="surf-buildings">Buildings</label>
+<select id="surf-buildings">
+<option selected="" value="sb3d">swissBUILDINGS3D (clean roofs and walls)</option>
+<option value="lidar">From the LiDAR points</option>
+</select>
+<label class="control-label" for="surf-lod">Building detail (swissBUILDINGS3D)</label>
+<select id="surf-lod">
+<option selected="" value="lod2">LOD2 as published (with roof overhangs)</option>
+<option value="flush">LOD2 without roof overhangs</option>
+</select>
+<label><input checked="" id="surf-check-lidar" type="checkbox"/> Check building heights against LiDAR (slower)</label>
+<label><input id="surf-mark-diff" type="checkbox"/> Mark roofs that differ from LiDAR by &gt; 1 m (red)</label>
+<label class="control-label" for="surf-style">Look</label>
+<select id="surf-style">
+<option selected="" value="white">White massing model</option>
+<option value="ortho">Raster texture (orthophoto, map …)</option>
+</select>
+<label><input checked="" id="surf-hide-points" type="checkbox"/> Hide points</label>
+<button class="primary" id="surf-build" type="button">Build surfaces</button>
+<button id="surf-clear" type="button">Remove</button>
+<div class="section-info" id="surf-info">
                             Terrain from swissALTI3D, buildings from swissBUILDINGS3D (or from the LiDAR
                             points). Vegetation, cars and poles are left out (trees: see above).
                         </div>
-                        <span class="control-label">Export</span>
-                        <label><input id="surf-closed" type="checkbox" checked> Closed solids (terrain with base, buildings closed at the edge)</label>
-                        <label><input id="surf-abs" type="checkbox"> Absolute LV95 coordinates (Rhino / OBJ; STL is always local)</label>
-                        <button id="surf-3dm" type="button" disabled>Rhino (.3dm)</button>
-                        <button id="surf-obj" type="button" disabled>OBJ (ZIP with texture)</button>
-                        <button id="surf-stl" type="button" disabled>STL</button>
-                    </div>
-                </details>
-
-                <details class="subfold">
-                    <summary>3.2 Contour lines</summary>
-                    <div class="ctrl">
-                        <label for="cont-gap">Height gap (m)</label>
-                        <input id="cont-gap" type="number" min="0.1" step="0.1" value="1" list="cont-gaps">
-                        <datalist id="cont-gaps">
-                            <option value="0.25"></option><option value="0.5"></option><option value="1"></option><option value="2"></option>
-                            <option value="5"></option><option value="10"></option><option value="20"></option><option value="50"></option>
-                        </datalist>
-                    </div>
-                    <div class="ctrl">
-                        <label for="cont-weights">Line weights</label>
-                        <select id="cont-weights">
-                            <option value="one">One line weight</option>
-                            <option value="two" selected>Two: index contour every X lines</option>
-                        </select>
-                        <label for="cont-thin" id="cont-thin-label">Contour line weight (mm)</label>
-                        <input id="cont-thin" type="number" min="0.01" step="0.01" value="0.13">
-                        <div id="cont-two-row">
-                            <div class="ctrl two">
-                                <div>
-                                    <label for="cont-every">Index every X lines</label>
-                                    <input id="cont-every" type="number" min="2" step="1" value="5">
-                                </div>
-                                <div>
-                                    <label for="cont-thick">Index line weight (mm)</label>
-                                    <input id="cont-thick" type="number" min="0.01" step="0.01" value="0.35">
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="ctrl">
-                        <label for="cont-smooth">Smooth the terrain first</label>
-                        <select id="cont-smooth">
-                            <option value="0" selected>No (exact swissALTI3D)</option>
-                            <option value="1">Light (1 m)</option>
-                            <option value="2">Medium (2 m)</option>
-                            <option value="5">Strong (5 m, for 1:5000 and smaller)</option>
-                        </select>
-                        <label for="cont-min">Leave out closed loops and pieces shorter than</label>
-                        <select id="cont-min">
-                            <option value="0">Keep all</option>
-                            <option value="5">5 m</option>
-                            <option value="10" selected>10 m</option>
-                            <option value="25">25 m</option>
-                        </select>
-                        <label><input id="cont-round" type="checkbox" checked> Round the corners of the lines</label>
-                    </div>
-                    <div class="ctrl">
-                        <button id="cont-run" type="button">Generate contour lines</button>
-                        <button id="cont-clear" type="button" disabled>Remove</button>
-                        <label><input id="cont-show" type="checkbox" checked> Show in 3D</label>
-                        <label for="cont-colour">Colour in 3D</label>
-                        <input id="cont-colour" type="color" value="#ffffff">
-                    </div>
-                    <div class="ctrl">
-                        <span class="control-label">Export</span>
-                        <button id="cont-3dm" type="button">Rhino (.3dm)</button>
-                        <button id="cont-dxf" type="button">DXF</button>
-                        <button id="cont-svg" type="button">SVG (plan)</button>
-                        <button id="cont-geojson" type="button">GeoJSON</button>
-                        <label for="cont-dxf-z">DXF lines</label>
-                        <select id="cont-dxf-z">
-                            <option value="3d" selected>At their height (3D polylines)</option>
-                            <option value="flat">Flat (z = 0, for plans)</option>
-                        </select>
-                        <label for="cont-scale">SVG scale</label>
-                        <select id="cont-scale">
-                            <option value="200">1:200</option>
-                            <option value="500">1:500</option>
-                            <option value="1000" selected>1:1000</option>
-                            <option value="2000">1:2000</option>
-                            <option value="5000">1:5000</option>
-                            <option value="10000">1:10 000</option>
-                        </select>
-                    </div>
-                    <div id="cont-info" class="section-info">
+<span class="control-label">Export</span>
+<label><input checked="" id="surf-closed" type="checkbox"/> Closed solids (terrain with base, buildings closed at the edge)</label>
+<label><input id="surf-abs" type="checkbox"/> Absolute LV95 coordinates (Rhino / OBJ; STL is always local)</label>
+<button disabled="" id="surf-3dm" type="button">Rhino (.3dm)</button>
+<button disabled="" id="surf-obj" type="button">OBJ (ZIP with texture)</button>
+<button disabled="" id="surf-stl" type="button">STL</button>
+</div></div></details><details class="subfold"><summary><span class="num">3.3</span><span class="ttl">Contour lines</span></summary><div class="sub-body"><div class="ctrl">
+<label for="cont-gap">Height gap (m)</label>
+<input id="cont-gap" list="cont-gaps" min="0.1" step="0.1" type="number" value="1"/>
+<datalist id="cont-gaps">
+<option value="0.25"></option><option value="0.5"></option><option value="1"></option><option value="2"></option>
+<option value="5"></option><option value="10"></option><option value="20"></option><option value="50"></option>
+</datalist>
+</div><div class="ctrl">
+<label for="cont-weights">Line weights</label>
+<select id="cont-weights">
+<option value="one">One line weight</option>
+<option selected="" value="two">Two: index contour every X lines</option>
+</select>
+<label for="cont-thin" id="cont-thin-label">Contour line weight (mm)</label>
+<input id="cont-thin" min="0.01" step="0.01" type="number" value="0.13"/>
+<div id="cont-two-row">
+<div class="ctrl two">
+<div>
+<label for="cont-every">Index every X lines</label>
+<input id="cont-every" min="2" step="1" type="number" value="5"/>
+</div>
+<div>
+<label for="cont-thick">Index line weight (mm)</label>
+<input id="cont-thick" min="0.01" step="0.01" type="number" value="0.35"/>
+</div>
+</div>
+</div>
+</div><div class="ctrl">
+<label for="cont-smooth">Smooth the terrain first</label>
+<select id="cont-smooth">
+<option selected="" value="0">No (exact swissALTI3D)</option>
+<option value="1">Light (1 m)</option>
+<option value="2">Medium (2 m)</option>
+<option value="5">Strong (5 m, for 1:5000 and smaller)</option>
+</select>
+<label for="cont-min">Leave out closed loops and pieces shorter than</label>
+<select id="cont-min">
+<option value="0">Keep all</option>
+<option value="5">5 m</option>
+<option selected="" value="10">10 m</option>
+<option value="25">25 m</option>
+</select>
+<label><input checked="" id="cont-round" type="checkbox"/> Round the corners of the lines</label>
+</div><div class="ctrl">
+<button class="primary" id="cont-run" type="button">Generate contour lines</button>
+<button disabled="" id="cont-clear" type="button">Remove</button>
+<button disabled="" id="cont-zoom" type="button">Zoom to lines</button>
+<label><input checked="" id="cont-show" type="checkbox"/> Show in 3D</label>
+<label for="cont-depth">In 3D</label>
+<select id="cont-depth">
+<option selected="" value="top">Always visible (also through forest and buildings)</option>
+<option value="terrain">Hidden by trees and buildings</option>
+</select>
+<label for="cont-colour">Colour in 3D</label>
+<input id="cont-colour" type="color" value="#ff9a1f"/>
+</div><div class="ctrl">
+<span class="control-label">Export</span>
+<button id="cont-3dm" type="button">Rhino (.3dm)</button>
+<button id="cont-dxf" type="button">DXF</button>
+<button id="cont-svg" type="button">SVG (plan)</button>
+<button id="cont-geojson" type="button">GeoJSON</button>
+<label for="cont-dxf-z">DXF lines</label>
+<select id="cont-dxf-z">
+<option selected="" value="3d">At their height (3D polylines)</option>
+<option value="flat">Flat (z = 0, for plans)</option>
+</select>
+<label for="cont-scale">SVG scale</label>
+<select id="cont-scale">
+<option value="200">1:200</option>
+<option value="500">1:500</option>
+<option selected="" value="1000">1:1000</option>
+<option value="2000">1:2000</option>
+<option value="5000">1:5000</option>
+<option value="10000">1:10 000</option>
+</select>
+</div><div class="section-info" id="cont-info">
                         Contour lines from swissALTI3D for the area above. Line weights go into the Rhino layers (print width)
                         and the SVG strokes; the DXF keeps contours and index contours on separate layers.
-                    </div>
-
-                </details>
-
-                <details class="subfold">
-                    <summary>3.3 Terrain download</summary>
-                    <div class="ctrl">
-                        <span class="control-label">Raster</span>
-                        <button id="topo-tif" type="button">GeoTIFF</button>
-                        <button id="topo-asc" type="button">ASCII grid</button>
-                        <button id="topo-xyz" type="button">XYZ</button>
-                    </div>
-                    <div class="ctrl">
-                        <span class="control-label">Mesh</span>
-                        <button id="topo-3dm" type="button">Rhino (.3dm)</button>
-                        <button id="topo-obj" type="button">OBJ</button>
-                        <button id="topo-stl" type="button">STL</button>
-                        <label><input id="topo-closed" type="checkbox" checked> Closed solid (walls and base, no open edges)</label>
-                        <label for="topo-base">Base below the lowest point</label>
-                        <select id="topo-base">
-                            <option value="2">2 m</option>
-                            <option value="10" selected>10 m</option>
-                            <option value="50">50 m</option>
-                        </select>
-                    </div>
-                    <div id="topo-info" class="section-info">
+                    </div></div></details><details class="subfold"><summary><span class="num">3.4</span><span class="ttl">Terrain download</span></summary><div class="sub-body"><div class="ctrl">
+<span class="control-label">Raster</span>
+<button id="topo-tif" type="button">GeoTIFF</button>
+<button id="topo-asc" type="button">ASCII grid</button>
+<button id="topo-xyz" type="button">XYZ</button>
+</div><div class="ctrl">
+<span class="control-label">Mesh</span>
+<button id="topo-3dm" type="button">Rhino (.3dm)</button>
+<button id="topo-obj" type="button">OBJ</button>
+<button id="topo-stl" type="button">STL</button>
+<label><input checked="" id="topo-closed" type="checkbox"/> Closed solid (walls and base, no open edges)</label>
+<label for="topo-base">Base below the lowest point</label>
+<select id="topo-base">
+<option value="2">2 m</option>
+<option selected="" value="10">10 m</option>
+<option value="50">50 m</option>
+</select>
+</div><div class="section-info" id="topo-info">
                         Terrain only (swissALTI3D, LV95, heights LN02). Meshes use a local origin (in the file name and
                         the Rhino document text) unless “absolute” is ticked.
-                    </div>
-                </details>
-            </div>
-        </details>
+                    </div></div></details></div></details>
 
-        <details class="fold">
-            <summary>4 3D Print</summary>
-            <div class="fold-body">
-                <div class="ctrl">
-                    <label for="print-scale" class="control-label">Scale</label>
-                    <select id="print-scale">
-                        <option value="500">1:500</option>
-                        <option value="1000">1:1000</option>
-                        <option value="2000" selected>1:2000</option>
-                        <option value="5000">1:5000</option>
-                        <option value="10000">1:10000</option>
-                    </select>
-                    <label for="print-exag" class="control-label">Vertical exaggeration</label>
-                    <select id="print-exag">
-                        <option value="1" selected>1× (true)</option>
-                        <option value="1.5">1.5×</option>
-                        <option value="2">2×</option>
-                        <option value="3">3×</option>
-                    </select>
-                    <label for="print-base" class="control-label">Base thickness</label>
-                    <select id="print-base">
-                        <option value="3">3 mm</option>
-                        <option value="5" selected>5 mm</option>
-                        <option value="10">10 mm</option>
-                    </select>
-                    <label for="print-detail" class="control-label">Detail</label>
-                    <select id="print-detail">
-                        <option value="auto" selected>Auto (about 0.2 mm on the print)</option>
-                        <option value="full">Full swissALTI3D (0.5 m, large file)</option>
-                        <option value="500">Medium (500 cells per side)</option>
-                        <option value="300">Coarse (300 cells per side)</option>
-                    </select>
-                    <label for="print-lod" class="control-label">Building detail</label>
-                    <select id="print-lod">
-                        <option value="flush" selected>LOD2 without roof overhangs (printable)</option>
-                        <option value="lod2">LOD2 as published (overhangs need supports)</option>
-                    </select>
-                    <span class="control-label">Print area (LV95, max. 2000 × 2000 m – may cross tile borders)</span>
-                    <label>Centre E <input id="print-ce" type="number" step="10"></label>
-                    <label>Centre N <input id="print-cn" type="number" step="10"></label>
-                    <label>Width m <input id="print-w" type="number" min="50" max="2000" step="50" value="1000"></label>
-                    <label>Height m <input id="print-h" type="number" min="50" max="2000" step="50" value="1000"></label>
-                    <div class="print-move">
-                        <button type="button" data-print-move="0,100">↑ 100 m</button>
-                        <button type="button" data-print-move="-100,0">← 100 m</button>
-                        <button type="button" data-print-move="100,0">→ 100 m</button>
-                        <button type="button" data-print-move="0,-100">↓ 100 m</button>
-                        <button id="print-here" type="button">Centre on view</button>
-                    </div>
-                    <label><input id="print-show" type="checkbox" checked> Show the print area (frame in 3D, drag it on the map)</label>
-                    <div id="print-info" class="section-info">Load a tile to place the print area.</div>
-                    <span class="control-label">Terrain</span>
-                    <button id="print-terrain-pos" type="button">Positive</button>
-                    <button id="print-terrain-neg" type="button">Negative mould</button>
-                    <span class="control-label">Terrain + buildings</span>
-                    <button id="print-all-pos" type="button">Positive</button>
-                    <button id="print-all-neg" type="button">Negative mould</button>
-                    <div class="section-info">
+<details class="fold"><summary><span class="num">4</span><span class="ttl">Vegetation</span></summary><div class="fold-body"><details class="subfold" open=""><summary><span class="num">4.1</span><span class="ttl">Detect trees</span></summary><div class="sub-body"><div class="ctrl">
+<label for="trees-minh">Minimum tree height <output id="trees-minh-out">3 m</output></label>
+<input id="trees-minh" max="10" min="2" step="0.5" type="range" value="3"/>
+<button class="primary" id="trees-detect" type="button">Detect trees in this tile</button>
+<div class="section-info" id="trees-info">
+                                        Single trees from the LiDAR vegetation points (height above swissALTI3D).
+                                        Good for solitary trees, avenues and parks; in dense forest crowns may merge.
+                                    </div>
+</div></div></details><details class="subfold"><summary><span class="num">4.2</span><span class="ttl">Crowns, season and growth</span></summary><div class="sub-body"><div class="ctrl">
+<label class="control-label" for="trees-style">Crowns</label>
+<select id="trees-style">
+<option value="blob">Soft volume</option>
+<option value="geometric">Geometric (calm, professional)</option>
+<option value="none">Hidden</option>
+</select>
+<label><input checked="" id="trees-bytype" type="checkbox"/> Colour by leaf type (estimated: needle blue-green, broadleaf yellow-green)</label>
+<label for="trees-season">Season <output id="trees-season-out">Jul</output></label>
+<input id="trees-season" max="12.9" min="1" step="0.1" type="range" value="7"/>
+<label for="trees-years">Growth <output id="trees-years-out">today</output></label>
+<input id="trees-years" max="100" min="0" step="5" type="range" value="0"/>
+<label class="control-label" for="trees-site">Site (height and life expectancy)</label>
+<select id="trees-site">
+<option value="street">Street trees (~60–70 years)</option>
+<option selected="" value="park">Park / open ground (~150–180 years)</option>
+<option value="forest">Forest (~250–300 years)</option>
+</select>
+<label><input checked="" id="trees-replant" type="checkbox"/> Replace trees that die with young trees</label>
+<label for="trees-opacity">Crown opacity</label>
+<input id="trees-opacity" max="1" min="0.1" step="0.05" type="range" value="0.6"/>
+</div></div></details><details class="subfold"><summary><span class="num">4.3</span><span class="ttl">Export</span></summary><div class="sub-body"><div class="ctrl">
+<button disabled="" id="trees-obj" type="button">Rhino (OBJ)</button>
+<button disabled="" id="trees-csv" type="button">CSV</button>
+<button disabled="" id="trees-geojson" type="button">GeoJSON</button>
+</div></div></details></div></details>
+
+<details class="fold"><summary><span class="num">5</span><span class="ttl">Water</span></summary><div class="fold-body"><details class="subfold" open=""><summary><span class="num">5.1</span><span class="ttl">Analysis</span></summary><div class="sub-body"><div class="ctrl">
+<label for="hydro-area">Area</label>
+<select id="hydro-area">
+<option selected="" value="auto">Own model, else print area, else tile, else map view</option>
+<option value="model">Own model + margin</option>
+<option value="area">Drawn area (bounding box of the polygon)</option><option value="tile">Selected tile</option>
+<option value="print">Print area</option>
+<option value="view">Map view (zoom the small map out for up to 10 × 10 km)</option>
+</select>
+</div><div class="ctrl">
+<label for="hydro-res">Resolution</label>
+<select id="hydro-res">
+<option selected="" value="auto">Auto (0.5 m small · 1 m to 3 × 3 km · 2–5 m to 10 × 10 km)</option>
+<option value="0.5">0.5 m (swissALTI3D native)</option>
+<option value="1">1 m</option>
+<option value="2">2 m</option>
+<option value="3">3 m</option>
+<option value="5">5 m</option>
+<option value="10">10 m</option>
+</select>
+</div><div class="ctrl">
+<label><input checked="" id="hydro-buildings" type="checkbox"/> Buildings as obstacles (swissBUILDINGS3D)</label>
+<button class="primary" id="hydro-run" type="button">Analyse surface runoff</button>
+</div><div class="section-info" id="hydro-info">
+                                    Surface runoff from swissALTI3D: flow lines, drop paths, catchments and ponding areas, in LV95.
+                                    Indicative only – no rain intensity, infiltration, sewers, culverts or kerbs. The official
+                                    BAFU map (rare events, &gt; 100 years) can be shown for comparison.
+                                </div></div></details><details class="subfold"><summary><span class="num">5.2</span><span class="ttl">Maps and flow lines</span></summary><div class="sub-body"><div class="ctrl">
+<label for="hydro-overlay">Map</label>
+<select id="hydro-overlay">
+<option selected="" value="acc">Flow accumulation</option>
+<option value="depth">Ponding depth (Senken)</option>
+<option value="twi">Wetness index</option>
+<option value="slope">Slope</option>
+<option value="bafu">BAFU Gefährdungskarte Oberflächenabfluss (official)</option>
+<option value="none">No map, lines only</option>
+</select>
+<div class="section-info" id="hydro-legend"></div>
+</div><div class="ctrl">
+<label for="hydro-threshold">Flow lines from an upstream area of</label>
+<select id="hydro-threshold">
+<option value="100">100 m²</option>
+<option value="250">250 m²</option>
+<option value="500">500 m²</option>
+<option selected="" value="1000">1'000 m²</option>
+<option value="2500">2'500 m²</option>
+<option value="10000">1 ha</option>
+<option value="50000">5 ha</option>
+</select>
+<label><input checked="" id="hydro-smooth" type="checkbox"/> Smooth lines</label>
+</div><div class="ctrl two">
+<div>
+<label for="hydro-3d-mode">3D viewer</label>
+<select id="hydro-3d-mode">
+<option selected="" value="terrain">On the terrain</option>
+<option value="top">Always on top</option>
+<option value="off">Hidden</option>
+</select>
+</div>
+<div>
+<label for="hydro-3d-opacity">Map opacity</label>
+<select id="hydro-3d-opacity">
+<option value="0.5">50 %</option>
+<option value="0.65">65 %</option>
+<option selected="" value="0.8">80 %</option>
+<option value="1">100 %</option>
+</select>
+</div>
+</div><div class="ctrl">
+<label><input id="hydro-show-map" type="checkbox"/> Also show on the small map</label>
+</div></div></details><details class="subfold"><summary><span class="num">5.3</span><span class="ttl">Ponds and rain</span></summary><div class="sub-body"><div class="ctrl two">
+<div>
+<label for="hydro-sink-depth">Ponding deeper than</label>
+<select id="hydro-sink-depth">
+<option value="0.05">5 cm</option>
+<option selected="" value="0.1">10 cm</option>
+<option value="0.25">25 cm</option>
+<option value="0.5">50 cm</option>
+</select>
+</div>
+<div>
+<label for="hydro-sink-volume">and larger than</label>
+<select id="hydro-sink-volume">
+<option value="0.5">0.5 m³</option>
+<option selected="" value="1">1 m³</option>
+<option value="5">5 m³</option>
+<option value="25">25 m³</option>
+</select>
+</div>
+</div><div class="ctrl two">
+<div>
+<label for="hydro-rain">Rain scenario (mm)</label>
+<input id="hydro-rain" min="0" step="5" type="number" value="50"/>
+</div>
+<div>
+<label for="hydro-coef">Runoff coefficient</label>
+<select id="hydro-coef">
+<option value="0.2">0.2 (meadow, forest)</option>
+<option selected="" value="0.5">0.5 (mixed)</option>
+<option value="0.8">0.8 (dense settlement)</option>
+<option value="1">1.0 (sealed, worst case)</option>
+</select>
+</div>
+</div><div id="hydro-ponds"></div><div class="ctrl">
+<label for="hydro-pond-fill">Pond volumes (3D view and export)</label>
+<select id="hydro-pond-fill">
+<option selected="" value="capacity">Full to the spill point (capacity)</option>
+<option value="scenario">Filled by the rain scenario</option>
+</select>
+<button disabled="" id="hydro-ponds-stl" type="button">Ponds STL</button>
+<button disabled="" id="hydro-ponds-obj" type="button">Ponds OBJ</button>
+<button disabled="" id="hydro-ponds-csv" type="button">Ponds CSV</button>
+</div></div></details><details class="subfold"><summary><span class="num">5.4</span><span class="ttl">Drop of water and catchment</span></summary><div class="sub-body"><div class="ctrl two">
+<button disabled="" id="hydro-path" type="button">Drop of water…</button>
+<button disabled="" id="hydro-catchment" type="button">Catchment…</button>
+</div><div class="ctrl">
+<button disabled="" id="hydro-clear-picks" type="button">Clear paths and catchments</button>
+</div></div></details><details class="subfold"><summary><span class="num">5.5</span><span class="ttl">Export</span></summary><div class="sub-body"><div class="ctrl">
+<label><input checked="" id="hydro-dxf-3d" type="checkbox"/> DXF on the terrain (3D polylines)</label>
+<label><input checked="" id="hydro-dxf-volumes" type="checkbox"/> DXF with pond volumes (3D faces)</label>
+<label><input id="hydro-dxf-local" type="checkbox"/> Local origin for DXF / STL / OBJ (for Rhino)</label>
+</div><div class="ctrl">
+<button disabled="" id="hydro-dxf" type="button">DXF</button>
+<button disabled="" id="hydro-geojson" type="button">GeoJSON</button>
+<button disabled="" id="hydro-png" type="button">Map PNG + PGW</button>
+<button disabled="" id="hydro-asc" type="button">Map ASCII grid</button>
+</div></div></details></div></details>
+
+<details class="fold"><summary><span class="num">6</span><span class="ttl">Parcels</span><span class="badge" id="parcels-count">0</span></summary><div class="fold-body"><div class="ctrl">
+<div class="search-row">
+<input autocomplete="off" id="parcels-search" placeholder="Parcel (e.g. Köniz 1234) or address" type="text"/>
+<button id="parcels-search-button" type="button">Find</button>
+</div>
+<div id="parcels-results"></div>
+<button id="parcels-pick" type="button">Pick a parcel on the map</button>
+</div><div class="ctrl two">
+<button disabled="" id="parcels-tile" type="button">All in this tile</button>
+<button id="parcels-view" type="button">All in map view</button>
+</div><div class="ctrl">
+<label><input id="parcels-proj" type="checkbox"/> Include projected parcels (in mutation)</label>
+<label><input id="parcels-sdr" type="checkbox"/> Include building rights (SDR)</label>
+<label><input checked="" id="parcels-show-map" type="checkbox"/> Show on map</label>
+<label><input checked="" id="parcels-show-3d" type="checkbox"/> Show in 3D (on swissALTI3D)</label>
+</div><div id="parcels-list"></div><div class="ctrl two">
+<button disabled="" id="parcels-select-all" type="button">Select all</button>
+<button disabled="" id="parcels-select-none" type="button">Select none</button>
+</div><div class="ctrl">
+<label><input id="parcels-dxf-3d" type="checkbox"/> DXF draped on terrain (3D polylines)</label>
+<label><input id="parcels-dxf-local" type="checkbox"/> DXF with local origin (for Rhino)</label>
+</div><div class="ctrl">
+<button disabled="" id="parcels-dxf" type="button">DXF</button>
+<button disabled="" id="parcels-geojson" type="button">GeoJSON</button>
+<button disabled="" id="parcels-csv" type="button">CSV (WKT)</button>
+<button disabled="" id="parcels-clear" type="button">Clear</button>
+<div class="section-info" id="parcels-export-scope"></div>
+</div><div class="section-info" id="parcels-info">
+                                    Parcel boundaries of the cadastral survey (amtliche Vermessung) from geodienste.ch, in LV95.
+                                    Open data in most cantons; JU, LU, NE, NW, OW and VD release vector data only with a contract.
+                                    Not legally binding.
+                                </div></div></details>
+
+<details class="fold">
+<summary><span class="num">7</span><span class="ttl">3D Print</span></summary>
+<div class="fold-body">
+<div class="ctrl">
+<label class="control-label" for="print-scale">Scale</label>
+<select id="print-scale">
+<option value="500">1:500</option>
+<option value="1000">1:1000</option>
+<option selected="" value="2000">1:2000</option>
+<option value="5000">1:5000</option>
+<option value="10000">1:10000</option>
+</select>
+<label class="control-label" for="print-exag">Vertical exaggeration</label>
+<select id="print-exag">
+<option selected="" value="1">1× (true)</option>
+<option value="1.5">1.5×</option>
+<option value="2">2×</option>
+<option value="3">3×</option>
+</select>
+<label class="control-label" for="print-base">Base thickness</label>
+<select id="print-base">
+<option value="3">3 mm</option>
+<option selected="" value="5">5 mm</option>
+<option value="10">10 mm</option>
+</select>
+<label class="control-label" for="print-detail">Detail</label>
+<select id="print-detail">
+<option selected="" value="auto">Auto (about 0.2 mm on the print)</option>
+<option value="full">Full swissALTI3D (0.5 m, large file)</option>
+<option value="500">Medium (500 cells per side)</option>
+<option value="300">Coarse (300 cells per side)</option>
+</select>
+<label class="control-label" for="print-lod">Building detail</label>
+<select id="print-lod">
+<option selected="" value="flush">LOD2 without roof overhangs (printable)</option>
+<option value="lod2">LOD2 as published (overhangs need supports)</option>
+</select>
+<span class="control-label">Print area (LV95, max. 2000 × 2000 m – may cross tile borders)</span>
+<label>Centre E <input id="print-ce" step="10" type="number"/></label>
+<label>Centre N <input id="print-cn" step="10" type="number"/></label>
+<label>Width m <input id="print-w" max="2000" min="50" step="50" type="number" value="1000"/></label>
+<label>Height m <input id="print-h" max="2000" min="50" step="50" type="number" value="1000"/></label>
+<div class="print-move">
+<button data-print-move="0,100" type="button">↑ 100 m</button>
+<button data-print-move="-100,0" type="button">← 100 m</button>
+<button data-print-move="100,0" type="button">→ 100 m</button>
+<button data-print-move="0,-100" type="button">↓ 100 m</button>
+<button id="print-here" type="button">Centre on view</button>
+</div>
+<label><input checked="" id="print-show" type="checkbox"/> Show the print area (frame in 3D, drag it on the map)</label>
+<div class="section-info" id="print-info">Load a tile to place the print area.</div>
+<span class="control-label">Terrain</span>
+<button id="print-terrain-pos" type="button">Positive</button>
+<button id="print-terrain-neg" type="button">Negative mould</button>
+<span class="control-label">Terrain + buildings</span>
+<button id="print-all-pos" type="button">Positive</button>
+<button id="print-all-neg" type="button">Negative mould</button>
+<div class="section-info">
                         Closed solids in millimetres at the chosen scale, loaded for the print area itself:
                         terrain from swissALTI3D, buildings from swissBUILDINGS3D at the chosen detail (exact roof
                         shapes, with or without roof overhangs) – in the positive and in the mould. The mould is mirrored and has a rim: pour into
                         it and turn the cast over.
                     </div>
-                </div>
-            </div>
-        </details>
+</div>
+</div>
+</details>
 
-        <details class="fold">
-            <summary>5 Landscape</summary>
-            <div class="fold-body">
-
-                <details class="subfold">
-                <summary>5.1 Vegetation</summary>
-                            <div class="fold-body">
-                                <div class="ctrl">
-                                    <label for="trees-minh">Minimum tree height <output id="trees-minh-out">3 m</output></label>
-                                    <input id="trees-minh" type="range" min="2" max="10" step="0.5" value="3">
-                                    <button id="trees-detect" type="button">Detect trees in this tile</button>
-                                    <div id="trees-info" class="section-info">
-                                        Single trees from the LiDAR vegetation points (height above swissALTI3D).
-                                        Good for solitary trees, avenues and parks; in dense forest crowns may merge.
-                                    </div>
-                                </div>
-                                <div class="ctrl">
-                                    <label for="trees-style" class="control-label">Crowns</label>
-                                    <select id="trees-style">
-                                        <option value="blob">Soft volume</option>
-                                        <option value="geometric">Geometric (calm, professional)</option>
-                                        <option value="none">Hidden</option>
-                                    </select>
-                                    <label><input id="trees-bytype" type="checkbox" checked> Colour by leaf type (estimated: needle blue-green, broadleaf yellow-green)</label>
-                                    <label for="trees-season">Season <output id="trees-season-out">Jul</output></label>
-                                    <input id="trees-season" type="range" min="1" max="12.9" step="0.1" value="7">
-                                    <label for="trees-years">Growth <output id="trees-years-out">today</output></label>
-                                    <input id="trees-years" type="range" min="0" max="100" step="5" value="0">
-                                    <label for="trees-site" class="control-label">Site (height and life expectancy)</label>
-                                    <select id="trees-site">
-                                        <option value="street">Street trees (~60–70 years)</option>
-                                        <option value="park" selected>Park / open ground (~150–180 years)</option>
-                                        <option value="forest">Forest (~250–300 years)</option>
-                                    </select>
-                                    <label><input id="trees-replant" type="checkbox" checked> Replace trees that die with young trees</label>
-                                    <label for="trees-opacity">Crown opacity</label>
-                                    <input id="trees-opacity" type="range" min="0.1" max="1" step="0.05" value="0.6">
-                                </div>
-                                <div class="ctrl">
-                                    <button id="trees-obj" type="button" disabled>Rhino (OBJ)</button>
-                                    <button id="trees-csv" type="button" disabled>CSV</button>
-                                    <button id="trees-geojson" type="button" disabled>GeoJSON</button>
-                                </div>
-                            </div>
-                        </details>
-
-                <details class="subfold">
-                <summary>5.2 Water</summary>
-                            <div class="fold-body">
-                                <div class="ctrl">
-                                    <label for="hydro-area">Area</label>
-                                    <select id="hydro-area">
-                                        <option value="auto" selected>Own model, else print area, else tile, else map view</option>
-                                        <option value="model">Own model + margin</option>
-                                        <option value="tile">Selected tile</option>
-                                        <option value="print">Print area</option>
-                                        <option value="view">Map view (zoom the small map out for up to 10 × 10 km)</option>
-                                    </select>
-                                </div>
-                                <div class="ctrl">
-                                    <label for="hydro-res">Resolution</label>
-                                    <select id="hydro-res">
-                                        <option value="auto" selected>Auto (0.5 m small · 1 m to 3 × 3 km · 2–5 m to 10 × 10 km)</option>
-                                        <option value="0.5">0.5 m (swissALTI3D native)</option>
-                                        <option value="1">1 m</option>
-                                        <option value="2">2 m</option>
-                                        <option value="3">3 m</option>
-                                        <option value="5">5 m</option>
-                                        <option value="10">10 m</option>
-                                    </select>
-                                </div>
-                                <div class="ctrl">
-                                    <label><input id="hydro-buildings" type="checkbox" checked> Buildings as obstacles (swissBUILDINGS3D)</label>
-                                    <button id="hydro-run" type="button">Analyse surface runoff</button>
-                                </div>
-                                <div class="ctrl">
-                                    <label for="hydro-overlay">Map</label>
-                                    <select id="hydro-overlay">
-                                        <option value="acc" selected>Flow accumulation</option>
-                                        <option value="depth">Ponding depth (Senken)</option>
-                                        <option value="twi">Wetness index</option>
-                                        <option value="slope">Slope</option>
-                                        <option value="bafu">BAFU Gefährdungskarte Oberflächenabfluss (official)</option>
-                                        <option value="none">No map, lines only</option>
-                                    </select>
-                                    <div id="hydro-legend" class="section-info"></div>
-                                </div>
-                                <div class="ctrl">
-                                    <label for="hydro-threshold">Flow lines from an upstream area of</label>
-                                    <select id="hydro-threshold">
-                                        <option value="100">100 m²</option>
-                                        <option value="250">250 m²</option>
-                                        <option value="500">500 m²</option>
-                                        <option value="1000" selected>1'000 m²</option>
-                                        <option value="2500">2'500 m²</option>
-                                        <option value="10000">1 ha</option>
-                                        <option value="50000">5 ha</option>
-                                    </select>
-                                    <label><input id="hydro-smooth" type="checkbox" checked> Smooth lines</label>
-                                </div>
-                                <div class="ctrl two">
-                                    <div>
-                                        <label for="hydro-sink-depth">Ponding deeper than</label>
-                                        <select id="hydro-sink-depth">
-                                            <option value="0.05">5 cm</option>
-                                            <option value="0.1" selected>10 cm</option>
-                                            <option value="0.25">25 cm</option>
-                                            <option value="0.5">50 cm</option>
-                                        </select>
-                                    </div>
-                                    <div>
-                                        <label for="hydro-sink-volume">and larger than</label>
-                                        <select id="hydro-sink-volume">
-                                            <option value="0.5">0.5 m³</option>
-                                            <option value="1" selected>1 m³</option>
-                                            <option value="5">5 m³</option>
-                                            <option value="25">25 m³</option>
-                                        </select>
-                                    </div>
-                                </div>
-                                <div class="ctrl two">
-                                    <div>
-                                        <label for="hydro-rain">Rain scenario (mm)</label>
-                                        <input id="hydro-rain" type="number" min="0" step="5" value="50">
-                                    </div>
-                                    <div>
-                                        <label for="hydro-coef">Runoff coefficient</label>
-                                        <select id="hydro-coef">
-                                            <option value="0.2">0.2 (meadow, forest)</option>
-                                            <option value="0.5" selected>0.5 (mixed)</option>
-                                            <option value="0.8">0.8 (dense settlement)</option>
-                                            <option value="1">1.0 (sealed, worst case)</option>
-                                        </select>
-                                    </div>
-                                </div>
-                                <div id="hydro-ponds"></div>
-                                <div class="ctrl">
-                                    <label for="hydro-pond-fill">Pond volumes (3D view and export)</label>
-                                    <select id="hydro-pond-fill">
-                                        <option value="capacity" selected>Full to the spill point (capacity)</option>
-                                        <option value="scenario">Filled by the rain scenario</option>
-                                    </select>
-                                    <button id="hydro-ponds-stl" type="button" disabled>Ponds STL</button>
-                                    <button id="hydro-ponds-obj" type="button" disabled>Ponds OBJ</button>
-                                    <button id="hydro-ponds-csv" type="button" disabled>Ponds CSV</button>
-                                </div>
-                                <div class="ctrl two">
-                                    <button id="hydro-path" type="button" disabled>Drop of water…</button>
-                                    <button id="hydro-catchment" type="button" disabled>Catchment…</button>
-                                </div>
-                                <div class="ctrl">
-                                    <button id="hydro-clear-picks" type="button" disabled>Clear paths and catchments</button>
-                                </div>
-                                <div class="ctrl two">
-                                    <div>
-                                        <label for="hydro-3d-mode">3D viewer</label>
-                                        <select id="hydro-3d-mode">
-                                            <option value="terrain" selected>On the terrain</option>
-                                            <option value="top">Always on top</option>
-                                            <option value="off">Hidden</option>
-                                        </select>
-                                    </div>
-                                    <div>
-                                        <label for="hydro-3d-opacity">Map opacity</label>
-                                        <select id="hydro-3d-opacity">
-                                            <option value="0.5">50 %</option>
-                                            <option value="0.65">65 %</option>
-                                            <option value="0.8" selected>80 %</option>
-                                            <option value="1">100 %</option>
-                                        </select>
-                                    </div>
-                                </div>
-                                <div class="ctrl">
-                                    <label><input id="hydro-show-map" type="checkbox"> Also show on the small map</label>
-                                </div>
-                                <div class="ctrl">
-                                    <label><input id="hydro-dxf-3d" type="checkbox" checked> DXF on the terrain (3D polylines)</label>
-                                    <label><input id="hydro-dxf-volumes" type="checkbox" checked> DXF with pond volumes (3D faces)</label>
-                                    <label><input id="hydro-dxf-local" type="checkbox"> Local origin for DXF / STL / OBJ (for Rhino)</label>
-                                </div>
-                                <div class="ctrl">
-                                    <button id="hydro-dxf" type="button" disabled>DXF</button>
-                                    <button id="hydro-geojson" type="button" disabled>GeoJSON</button>
-                                    <button id="hydro-png" type="button" disabled>Map PNG + PGW</button>
-                                    <button id="hydro-asc" type="button" disabled>Map ASCII grid</button>
-                                </div>
-                                <div id="hydro-info" class="section-info">
-                                    Surface runoff from swissALTI3D: flow lines, drop paths, catchments and ponding areas, in LV95.
-                                    Indicative only – no rain intensity, infiltration, sewers, culverts or kerbs. The official
-                                    BAFU map (rare events, &gt; 100 years) can be shown for comparison.
-                                </div>
-                            </div>
-                        </details>
-
-                <details class="subfold">
-                <summary>5.3 Parcels <span id="parcels-count" class="badge">0</span></summary>
-                            <div class="fold-body">
-                                <div class="ctrl">
-                                    <div class="search-row">
-                                        <input id="parcels-search" type="text" placeholder="Parcel (e.g. Köniz 1234) or address" autocomplete="off">
-                                        <button id="parcels-search-button" type="button">Find</button>
-                                    </div>
-                                    <div id="parcels-results"></div>
-                                    <button id="parcels-pick" type="button">Pick a parcel on the map</button>
-                                </div>
-                                <div class="ctrl two">
-                                    <button id="parcels-tile" type="button" disabled>All in this tile</button>
-                                    <button id="parcels-view" type="button">All in map view</button>
-                                </div>
-                                <div class="ctrl">
-                                    <label><input id="parcels-proj" type="checkbox"> Include projected parcels (in mutation)</label>
-                                    <label><input id="parcels-sdr" type="checkbox"> Include building rights (SDR)</label>
-                                    <label><input id="parcels-show-map" type="checkbox" checked> Show on map</label>
-                                    <label><input id="parcels-show-3d" type="checkbox" checked> Show in 3D (on swissALTI3D)</label>
-                                </div>
-                                <div id="parcels-list"></div>
-                                <div class="ctrl two">
-                                    <button id="parcels-select-all" type="button" disabled>Select all</button>
-                                    <button id="parcels-select-none" type="button" disabled>Select none</button>
-                                </div>
-                                <div class="ctrl">
-                                    <label><input id="parcels-dxf-3d" type="checkbox"> DXF draped on terrain (3D polylines)</label>
-                                    <label><input id="parcels-dxf-local" type="checkbox"> DXF with local origin (for Rhino)</label>
-                                </div>
-                                <div class="ctrl">
-                                    <button id="parcels-dxf" type="button" disabled>DXF</button>
-                                    <button id="parcels-geojson" type="button" disabled>GeoJSON</button>
-                                    <button id="parcels-csv" type="button" disabled>CSV (WKT)</button>
-                                    <button id="parcels-clear" type="button" disabled>Clear</button>
-                                    <div id="parcels-export-scope" class="section-info"></div>
-                                </div>
-                                <div id="parcels-info" class="section-info">
-                                    Parcel boundaries of the cadastral survey (amtliche Vermessung) from geodienste.ch, in LV95.
-                                    Open data in most cantons; JU, LU, NE, NW, OW and VD release vector data only with a contract.
-                                    Not legally binding.
-                                </div>
-                            </div>
-                        </details>
-
-            </div>
-        </details>
-
-        <details class="fold">
-            <summary>6 Light &amp; Atmosphere</summary>
-            <div class="fold-body">
-                <div class="ctrl">
-                    <label><input id="atmo-sun" type="checkbox" checked> Sun from date and time</label>
-                    <input id="atmo-date" type="date">
-                    <label for="atmo-time">Time <output id="atmo-time-out">15:00</output></label>
-                    <input id="atmo-time" type="range" min="5" max="21.5" step="0.25" value="15">
-                    <div id="atmo-sun-info" class="section-info"></div>
-                    <label><input id="atmo-shadows" type="checkbox" checked> Shadows (buildings and crowns)</label>
-                    <label><input id="atmo-fog" type="checkbox"> Distance fog</label>
-                    <label for="atmo-fogdist">Fog distance <output id="atmo-fogdist-out">1500 m</output></label>
-                    <input id="atmo-fogdist" type="range" min="200" max="6000" step="100" value="1500">
-                    <label><input id="atmo-sky" type="checkbox"> Sky in rendered images (off: viewer background)</label>
-                    <label><input id="atmo-vignette" type="checkbox"> Vignette in rendered images</label>
-                    <label><input id="atmo-dof" type="checkbox"> Depth of field (tilt-shift) in rendered images</label>
-                    <label for="atmo-dof-focus">Sharp band (top → bottom)</label>
-                    <input id="atmo-dof-focus" type="range" min="0.15" max="0.9" step="0.05" value="0.6">
-                    <label for="atmo-dof-strength">Blur strength</label>
-                    <input id="atmo-dof-strength" type="range" min="0" max="1" step="0.1" value="0.5">
-                    <span class="control-label">Scale figures</span>
-                    <label><input id="figures-on" type="checkbox"> Show scale figures (needs surfaces)</label>
-                    <label for="figures-count" class="control-label">Number</label>
-                    <select id="figures-count">
-                        <option value="8">8</option>
-                        <option value="16" selected>16</option>
-                        <option value="30">30</option>
-                        <option value="60">60</option>
-                    </select>
-                    <label for="figures-radius" class="control-label">Around the view centre</label>
-                    <select id="figures-radius">
-                        <option value="25">25 m</option>
-                        <option value="60" selected>60 m</option>
-                        <option value="150">150 m</option>
-                    </select>
-                    <button id="figures-shuffle" type="button">New arrangement</button>
-                    <div class="section-info">
+<details class="fold">
+<summary><span class="num">8</span><span class="ttl">Light &amp; Atmosphere</span></summary>
+<div class="fold-body">
+<div class="ctrl">
+<label><input checked="" id="atmo-sun" type="checkbox"/> Sun from date and time</label>
+<input id="atmo-date" type="date"/>
+<label for="atmo-time">Time <output id="atmo-time-out">15:00</output></label>
+<input id="atmo-time" max="21.5" min="5" step="0.25" type="range" value="15"/>
+<div class="section-info" id="atmo-sun-info"></div>
+<label><input checked="" id="atmo-shadows" type="checkbox"/> Shadows (buildings and crowns)</label>
+<label><input id="atmo-fog" type="checkbox"/> Distance fog</label>
+<label for="atmo-fogdist">Fog distance <output id="atmo-fogdist-out">1500 m</output></label>
+<input id="atmo-fogdist" max="6000" min="200" step="100" type="range" value="1500"/>
+<label><input id="atmo-sky" type="checkbox"/> Sky in rendered images (off: viewer background)</label>
+<label><input id="atmo-vignette" type="checkbox"/> Vignette in rendered images</label>
+<label><input id="atmo-dof" type="checkbox"/> Depth of field (tilt-shift) in rendered images</label>
+<label for="atmo-dof-focus">Sharp band (top → bottom)</label>
+<input id="atmo-dof-focus" max="0.9" min="0.15" step="0.05" type="range" value="0.6"/>
+<label for="atmo-dof-strength">Blur strength</label>
+<input id="atmo-dof-strength" max="1" min="0" step="0.1" type="range" value="0.5"/>
+<span class="control-label">Scale figures</span>
+<label><input id="figures-on" type="checkbox"/> Show scale figures (needs surfaces)</label>
+<label class="control-label" for="figures-count">Number</label>
+<select id="figures-count">
+<option value="8">8</option>
+<option selected="" value="16">16</option>
+<option value="30">30</option>
+<option value="60">60</option>
+</select>
+<label class="control-label" for="figures-radius">Around the view centre</label>
+<select id="figures-radius">
+<option value="25">25 m</option>
+<option selected="" value="60">60 m</option>
+<option value="150">150 m</option>
+</select>
+<button id="figures-shuffle" type="button">New arrangement</button>
+<div class="section-info">
                         Sun, shadows and fog act on surfaces, tree crowns and figures, live in the viewer and
                         in the renders; trees and figures also cast shadows. Points are not shaded.
                     </div>
-                </div>
-            </div>
-        </details>
+</div>
+</div>
+</details>
 
-        <details class="fold">
-            <summary>7 Render Image</summary>
-            <div class="fold-body">
-                <div class="ctrl">
-                    <label for="render-width" class="control-label">Width</label>
-                    <select id="render-width">
-                        <option value="2000">2000 px</option>
-                        <option value="4000" selected>4000 px</option>
-                        <option value="8000">8000 px</option>
-                    </select>
-                    <span class="control-label">Styles (one image each)</span>
-                    <label><input id="render-st-model-white" type="checkbox" checked> White model</label>
-                    <label><input id="render-st-model-tex" type="checkbox"> Textured model</label>
-                    <label><input id="render-st-points" type="checkbox" checked> Points, closed</label>
-                    <label><input id="render-st-points-white" type="checkbox"> Points on white</label>
-                    <label><input id="render-st-shown" type="checkbox"> As shown</label>
-                    <label><input id="render-trees" type="checkbox" checked> Include tree crowns</label>
-                    <button id="render-button" type="button">Render current view (PNG)</button>
-                    <div class="section-info">
+<details class="fold">
+<summary><span class="num">9</span><span class="ttl">Render Image</span></summary>
+<div class="fold-body">
+<div class="ctrl">
+<label class="control-label" for="render-width">Width</label>
+<select id="render-width">
+<option value="2000">2000 px</option>
+<option selected="" value="4000">4000 px</option>
+<option value="8000">8000 px</option>
+</select>
+<span class="control-label">Styles (one image each)</span>
+<label><input checked="" id="render-st-model-white" type="checkbox"/> White model</label>
+<label><input id="render-st-model-tex" type="checkbox"/> Textured model</label>
+<label><input checked="" id="render-st-points" type="checkbox"/> Points, closed</label>
+<label><input id="render-st-points-white" type="checkbox"/> Points on white</label>
+<label><input id="render-st-shown" type="checkbox"/> As shown</label>
+<label><input checked="" id="render-trees" type="checkbox"/> Include tree crowns</label>
+<button id="render-button" type="button">Render current view (PNG)</button>
+<div class="section-info">
                         Renders the current camera view once per ticked style. The model styles need
                         "Build surfaces" first. More detail is loaded first; Esc cancels.
                     </div>
-                </div>
-            </div>
-        </details>
+</div>
+</div>
+</details>
 
-        <details class="fold">
-            <summary>8 Section</summary>
-            <div class="fold-body">
-                <div class="section-buttons">
-                    <button id="horizontal-section-button" type="button" disabled>Horizontal</button>
-                    <button id="vertical-section-button" type="button" disabled>Vertical</button>
-                    <button id="clear-section-button" type="button" disabled>Clear</button>
-                </div>
-                <div id="section-info" class="section-info">Load a point cloud to create sections. They also cut the surfaces, trees and figures.</div>
-            </div>
-        </details>
+<details class="fold">
+<summary><span class="num">10</span><span class="ttl">Section</span></summary>
+<div class="fold-body">
+<div class="section-buttons">
+<button disabled="" id="horizontal-section-button" type="button">Horizontal</button>
+<button disabled="" id="vertical-section-button" type="button">Vertical</button>
+<button disabled="" id="clear-section-button" type="button">Clear</button>
+</div>
+<div class="section-info" id="section-info">Load a point cloud to create sections. They also cut the surfaces, trees and figures.</div>
+</div>
+</details>
 
-        <details class="fold">
-            <summary>9 Export</summary>
-            <div class="fold-body">
-                <p class="hint">Reads every point of the COPC file, not just what is in view. Output is an uncompressed LAS 1.4 file (point format 7, with RGB) in LV95.</p>
+<details class="fold">
+<summary><span class="num">11</span><span class="ttl">Export</span></summary>
+<div class="fold-body">
+<p class="hint">Reads every point of the COPC file, not just what is in view. Output is an uncompressed LAS 1.4 file (point format 7, with RGB) in LV95.</p>
+<div class="ctrl check">
+<input checked="" id="exp-rgb" type="checkbox"/>
+<label for="exp-rgb">Colour with SWISSIMAGE RGB</label>
+</div>
+<div class="export-buttons">
+<button class="primary" disabled="" id="export-tile-button" type="button">Export coloured tile</button>
+<button class="primary" disabled="" id="export-section-button" type="button">Export section</button>
+<button hidden="" id="export-cancel-button" type="button">Cancel export</button>
+</div>
+<div class="section-info" id="export-info">Select a tile to enable export. Sections are exported from the active section box.</div>
+<details class="subfold" open="">
+<summary><span class="num">11.1</span><span class="ttl">All exports</span></summary>
+<div class="export-shortcuts sub-body">
+<p class="hint">Shortcuts to the export buttons in the sections above; their settings apply. Greyed out until that part is ready.</p>
+<span class="control-label">3.2 Surfaces</span>
+<button data-export="surf-3dm" type="button">Rhino (.3dm)</button>
+<button data-export="surf-obj" type="button">OBJ</button>
+<button data-export="surf-stl" type="button">STL</button>
+<span class="control-label">3.3 Contour lines</span>
+<button data-export="cont-3dm" type="button">Rhino (.3dm)</button>
+<button data-export="cont-dxf" type="button">DXF</button>
+<button data-export="cont-svg" type="button">SVG</button>
+<button data-export="cont-geojson" type="button">GeoJSON</button>
+<span class="control-label">3.4 Terrain download</span>
+<button data-export="topo-tif" type="button">GeoTIFF</button>
+<button data-export="topo-asc" type="button">ASCII grid</button>
+<button data-export="topo-xyz" type="button">XYZ</button>
+<button data-export="topo-3dm" type="button">Rhino (.3dm)</button>
+<button data-export="topo-obj" type="button">OBJ</button>
+<button data-export="topo-stl" type="button">STL</button>
+<span class="control-label">7 3D Print</span>
+<button data-export="print-terrain-pos" type="button">Terrain positive</button>
+<button data-export="print-terrain-neg" type="button">Terrain mould</button>
+<button data-export="print-all-pos" type="button">+ buildings positive</button>
+<button data-export="print-all-neg" type="button">+ buildings mould</button>
+<span class="control-label">4 Vegetation</span>
+<button data-export="trees-obj" type="button">Rhino (OBJ)</button>
+<button data-export="trees-csv" type="button">CSV</button>
+<button data-export="trees-geojson" type="button">GeoJSON</button>
+<span class="control-label">5 Water</span>
+<button data-export="hydro-dxf" type="button">DXF</button>
+<button data-export="hydro-geojson" type="button">GeoJSON</button>
+<button data-export="hydro-png" type="button">Map PNG + PGW</button>
+<button data-export="hydro-asc" type="button">Map ASCII grid</button>
+<button data-export="hydro-ponds-stl" type="button">Ponds STL</button>
+<button data-export="hydro-ponds-obj" type="button">Ponds OBJ</button>
+<button data-export="hydro-ponds-csv" type="button">Ponds CSV</button>
+<span class="control-label">6 Parcels</span>
+<button data-export="parcels-dxf" type="button">DXF</button>
+<button data-export="parcels-geojson" type="button">GeoJSON</button>
+<button data-export="parcels-csv" type="button">CSV (WKT)</button>
+<span class="control-label">9 Render Image</span>
+<button data-export="render-button" type="button">Render current view (PNG)</button>
+</div>
+</details>
+</div>
+</details>
 
-                <div class="ctrl check">
-                    <input id="exp-rgb" type="checkbox" checked>
-                    <label for="exp-rgb">Colour with SWISSIMAGE RGB</label>
-                </div>
-
-                <div class="export-buttons">
-                    <button id="export-tile-button" type="button" class="primary" disabled>Export coloured tile</button>
-                    <button id="export-section-button" type="button" class="primary" disabled>Export section</button>
-                    <button id="export-cancel-button" type="button" hidden>Cancel export</button>
-                </div>
-
-                <div id="export-info" class="section-info">Select a tile to enable export. Sections are exported from the active section box.</div>
-                            <details class="subfold" open>
-                    <summary>All exports</summary>
-                    <div class="export-shortcuts">
-                        <p class="hint">Shortcuts to the export buttons in the sections above; their settings apply. Greyed out until that part is ready.</p>
-                        <span class="control-label">3.1 Topography: surfaces</span>
-                        <button type="button" data-export="surf-3dm">Rhino (.3dm)</button>
-                        <button type="button" data-export="surf-obj">OBJ</button>
-                        <button type="button" data-export="surf-stl">STL</button>
-                        <span class="control-label">3.2 Topography: contour lines</span>
-                        <button type="button" data-export="cont-3dm">Rhino (.3dm)</button>
-                        <button type="button" data-export="cont-dxf">DXF</button>
-                        <button type="button" data-export="cont-svg">SVG</button>
-                        <button type="button" data-export="cont-geojson">GeoJSON</button>
-                        <span class="control-label">3.3 Topography: terrain</span>
-                        <button type="button" data-export="topo-tif">GeoTIFF</button>
-                        <button type="button" data-export="topo-asc">ASCII grid</button>
-                        <button type="button" data-export="topo-xyz">XYZ</button>
-                        <button type="button" data-export="topo-3dm">Rhino (.3dm)</button>
-                        <button type="button" data-export="topo-obj">OBJ</button>
-                        <button type="button" data-export="topo-stl">STL</button>
-                        <span class="control-label">4 3D Print</span>
-                        <button type="button" data-export="print-terrain-pos">Terrain positive</button>
-                        <button type="button" data-export="print-terrain-neg">Terrain mould</button>
-                        <button type="button" data-export="print-all-pos">+ buildings positive</button>
-                        <button type="button" data-export="print-all-neg">+ buildings mould</button>
-                        <span class="control-label">5.1 Vegetation</span>
-                        <button type="button" data-export="trees-obj">Rhino (OBJ)</button>
-                        <button type="button" data-export="trees-csv">CSV</button>
-                        <button type="button" data-export="trees-geojson">GeoJSON</button>
-                        <span class="control-label">5.2 Water</span>
-                        <button type="button" data-export="hydro-dxf">DXF</button>
-                        <button type="button" data-export="hydro-geojson">GeoJSON</button>
-                        <button type="button" data-export="hydro-png">Map PNG + PGW</button>
-                        <button type="button" data-export="hydro-asc">Map ASCII grid</button>
-                        <button type="button" data-export="hydro-ponds-stl">Ponds STL</button>
-                        <button type="button" data-export="hydro-ponds-obj">Ponds OBJ</button>
-                        <button type="button" data-export="hydro-ponds-csv">Ponds CSV</button>
-                        <span class="control-label">5.3 Parcels</span>
-                        <button type="button" data-export="parcels-dxf">DXF</button>
-                        <button type="button" data-export="parcels-geojson">GeoJSON</button>
-                        <button type="button" data-export="parcels-csv">CSV (WKT)</button>
-                        <span class="control-label">7 Render Image</span>
-                        <button type="button" data-export="render-button">Render current view (PNG)</button>
-                    </div>
-                </details>
-
-            </div>
-        </details>
-
-    </aside>
+</aside>
 
     <!-- Status -->
     <div id="status">Ready.</div>
@@ -1156,6 +1073,7 @@
 <script src="./surfaces.js"></script>
 <script src="./figures.js"></script>
 <script src="./print.js"></script>
+<script src="./area.js"></script>
 <script src="./topo.js"></script>
 <script src="./contours.js"></script>
 <script src="./render.js"></script>

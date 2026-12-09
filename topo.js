@@ -1,5 +1,5 @@
 /*
- * Swiss LiDAR Viewer - 3.3 Terrain download (and the shared area / resolution of 3 Topography)
+ * Swiss LiDAR Viewer - 3.4 Terrain download (and 3.1 Area and resolution of 3 Topography)
  *
  * swissALTI3D (0.5 m, or 2 m for coarse grids) for a chosen extent:
  *   tile, print area, map view, own model + margin, or custom E / N / size
@@ -36,9 +36,14 @@
             if (!(e > 2.4e6 && n > 1.0e6)) throw new Error("Enter the centre E / N in LV95.");
             return { minE: e - w / 2, maxE: e + w / 2, minN: n - h / 2, maxN: n + h / 2, label: "custom" };
         }
+        if (which === "area") {
+            const b = window.swissArea?.bbox?.();
+            if (!b) throw new Error("No area drawn: use “Draw area” in Map and search (left).");
+            return { ...b, label: "drawn area", polygon: window.swissArea.polygon() };
+        }
         if (which === "print") {
             const a = window.swissPrint?.area;
-            if (!a || !(a.cE === a.cE)) throw new Error("No print area set (4 3D Print).");
+            if (!a || !(a.cE === a.cE)) throw new Error("No print area set (7 3D Print).");
             return { minE: a.cE - a.w / 2, maxE: a.cE + a.w / 2, minN: a.cN - a.h / 2, maxN: a.cN + a.h / 2, label: "print area" };
         }
         if (which === "model") {
@@ -65,7 +70,7 @@
         const maxE = Math.ceil(b.maxE / res) * res, maxN = Math.ceil(b.maxN / res) * res;
         const nx = Math.round((maxE - minE) / res), ny = Math.round((maxN - minN) / res);
         const tiles = (Math.floor((maxE - 1e-6) / 1000) - Math.floor(minE / 1000) + 1) * (Math.floor((maxN - 1e-6) / 1000) - Math.floor(minN / 1000) + 1);
-        return { ...b, minE, minN, maxE, maxN, res, nx, ny, cells: nx * ny, tiles };
+        return { ...b, minE, minN, maxE, maxN, res, nx, ny, cells: nx * ny, tiles, polygon: b.polygon || null };
     }
 
     function describe() {
@@ -80,8 +85,8 @@
         }
     }
 
-    /* heights at cell centres, row 0 = SOUTH (j = north index) */
-    async function loadGrid(p) {
+    /* heights at cell centres, row 0 = SOUTH (j = north index); clip: NaN outside a drawn polygon */
+    async function loadGrid(p, { clip = true } = {}) {
         if (p.tiles > 121) throw new Error("Area too large: at most 10 × 10 km.");
         if (p.res < 2 && p.tiles > 9) throw new Error("0.5 / 1 m only up to 3 × 3 km – choose 2 m or coarser.");
         const gsd = p.res < 2 ? 0.5 : 2;
@@ -93,6 +98,9 @@
         for (let j = 0; j < p.ny; j++) {
             const n = p.minN + (j + 0.5) * p.res;
             for (let i = 0; i < p.nx; i++) z[j * p.nx + i] = terrain.at(p.minE + (i + 0.5) * p.res, n);
+        }
+        if (clip && p.polygon && window.swissArea?.mask) {
+            window.swissArea.mask(z, p.nx, p.ny, p.minE + p.res / 2, p.minN + p.res / 2, p.res);
         }
         return z;
     }
@@ -119,7 +127,9 @@
             const p = plan();
             const limit = format === "tif" || format === "asc" ? LIMITS.raster : format === "xyz" ? LIMITS.xyz : LIMITS.mesh;
             if (p.cells > limit) throw new Error(`${(p.cells / 1e6).toFixed(1)} M cells is too many for ${format.toUpperCase()} (max. ${limit / 1e6} M) – choose a coarser resolution or a smaller extent.`);
-            const z = await loadGrid(p);
+            const mesh = !(format === "tif" || format === "asc" || format === "xyz");
+            // meshes need a full grid: they use the bounding box of a drawn area
+            const z = await loadGrid(p, { clip: !mesh });
             const base = `swissALTI3D_${Math.round(p.minE)}_${Math.round(p.minN)}_${p.nx * p.res}x${p.ny * p.res}m_${p.res}m`;
 
             if (format === "tif") {
@@ -183,6 +193,7 @@
         const map_ = { "topo-tif": "tif", "topo-asc": "asc", "topo-xyz": "xyz", "topo-3dm": "3dm", "topo-obj": "obj", "topo-stl": "stl" };
         for (const [id, f] of Object.entries(map_)) el(id)?.addEventListener("click", () => run(f));
         for (const id of ["topo-extent", "topo-res", "topo-e", "topo-n", "topo-w", "topo-h"]) el(id)?.addEventListener("change", describe);
+        window.swissArea?.onChange(() => { if (el("topo-extent")?.value === "area") describe(); });
         el("topo-extent")?.addEventListener("change", () => {
             const custom = el("topo-extent").value === "custom";
             if (el("topo-custom")) el("topo-custom").hidden = !custom;

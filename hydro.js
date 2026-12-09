@@ -470,6 +470,11 @@
 
     function chosenArea() {
         const which = opt("hydro-area", "auto");
+        if (which === "area") {
+            const b = window.swissArea?.bbox?.();
+            if (!b) throw new Error("No area drawn: use “Draw area” in Map and search (left).");
+            return { ...b, label: "drawn area (bounding box)" };
+        }
         const model = window.swissDesign?.bbox?.();
         if (which === "model" || (which === "auto" && model && window.swissDesign?.active())) {
             if (!model) throw new Error("No own model loaded (left panel “Own model”).");

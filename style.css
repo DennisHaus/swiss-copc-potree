@@ -609,3 +609,87 @@ label > input[type="checkbox"] { flex: none; width: 14px; height: 14px; margin: 
 .area-tools { margin-top: 12px; }
 .sub-body > p.hint:first-child { margin: 0 0 10px; }
 #cont-two-row { margin-top: 10px; }
+
+/* ---------- Home screen overlay ---------- */
+#home-overlay {
+    position: fixed;
+    inset: var(--top) 0 0 0;
+    z-index: 4000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.5);
+    opacity: 0;
+    transition: opacity 0.45s ease;
+    cursor: pointer;
+}
+#home-overlay.visible { opacity: 1; }
+#home-overlay .home-inner {
+    max-width: 880px;
+    padding: 0 32px;
+    text-align: center;
+    cursor: default;
+    transform: translateY(12px);
+    transition: transform 0.6s ease;
+}
+#home-overlay.visible .home-inner { transform: none; }
+.home-kicker {
+    color: #bdbdbd;
+    font-size: 12px;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+}
+.home-title {
+    margin: 14px 0 10px;
+    font-size: clamp(44px, 8vw, 104px);
+    font-weight: 600;
+    line-height: 0.98;
+    letter-spacing: -0.035em;
+    color: #fff;
+    text-shadow: 0 2px 30px rgba(0, 0, 0, 0.6);
+}
+.home-lead {
+    margin: 0 auto;
+    max-width: 560px;
+    color: #d6d6d6;
+    font-size: 16px;
+    line-height: 1.5;
+}
+.home-place {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 26px;
+    padding: 7px 14px;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.35);
+    color: #f2f2f2;
+    font-size: 13px;
+}
+.home-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #ff9a1f;
+    animation: home-pulse 1.8s ease-in-out infinite;
+}
+@keyframes home-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(255, 154, 31, 0.6); }
+    50%      { box-shadow: 0 0 0 7px rgba(255, 154, 31, 0); }
+}
+.home-actions {
+    display: flex;
+    justify-content: center;
+    gap: 10px;
+    margin-top: 22px;
+}
+.home-actions button {
+    height: 36px;
+    padding: 0 20px;
+    font-size: 14px;
+}
+@media (max-width: 700px) {
+    .home-lead { font-size: 14px; }
+}
+

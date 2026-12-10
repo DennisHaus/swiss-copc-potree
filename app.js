@@ -391,7 +391,10 @@ function initUI() {
 
     getEl("fitButton")?.addEventListener(
         "click",
-        fitCurrentPointCloud
+        () => {
+            window.swissHome?.stopOrbit?.();
+            fitCurrentPointCloud();
+        }
     );
 
     getEl("clearButton")?.addEventListener(

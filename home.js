@@ -2,9 +2,9 @@
    HOME SCREEN
    On start-up a random Central Swiss summit tile is loaded,
    coloured with SWISSIMAGE and slowly orbited behind a landing
-   overlay. Only tiles that swisstopo serves as COPC are used,
-   because they stream in seconds; summits whose newest tile is
-   still plain LAZ are skipped until a COPC version appears.
+   overlay. Only tiles that swisstopo serves as COPC are listed,
+   because they stream in seconds; if one of them is ever missing
+   its COPC asset it is skipped.
 
    Skip the home screen with ?home=0 in the URL.
    ============================================================ */
@@ -12,18 +12,22 @@
 (function () {
     "use strict";
 
-    // name, LV95 E/N of the summit, height (m a.s.l.), canton
+    // name, LV95 E/N of the summit, height (m a.s.l.), canton.
+    // All ten tiles are served as COPC (swisstopo flight 2024), so
+    // they stream in a few seconds. Pilatus, Stanserhorn and
+    // Bürgenstock only exist as plain LAZ (2019/2020) and take over
+    // a minute; add them back once swisstopo publishes COPC there.
     const SUMMITS = [
-        { name: "Rigi Kulm",                 e: 2679498, n: 1212141, h: 1797, ct: "SZ" },
-        { name: "Pilatus",                   e: 2662199, n: 1203444, h: 2118, ct: "OW" },
-        { name: "Stanserhorn",               e: 2668666, n: 1198021, h: 1898, ct: "NW" },
-        { name: "Bürgenstock · Hammetschwand", e: 2672834, n: 1205984, h: 1128, ct: "LU" },
-        { name: "Grosser Mythen",            e: 2695030, n: 1209497, h: 1898, ct: "SZ" },
-        { name: "Fronalpstock",              e: 2691252, n: 1202705, h: 1922, ct: "SZ" },
-        { name: "Wildspitz · Rossberg",      e: 2686488, n: 1215458, h: 1580, ct: "ZG" },
-        { name: "Hochstuckli",               e: 2693567, n: 1212640, h: 1566, ct: "SZ" },
-        { name: "Rigi Scheidegg",            e: 2682459, n: 1209047, h: 1661, ct: "SZ" },
-        { name: "Chaiserstock",              e: 2698234, n: 1198281, h: 2515, ct: "SZ" }
+        { name: "Rigi Kulm",            e: 2679519, n: 1212281, h: 1797, ct: "SZ" },
+        { name: "Rigi Scheidegg",       e: 2682459, n: 1209047, h: 1661, ct: "SZ" },
+        { name: "Wildspitz · Rossberg", e: 2686488, n: 1215458, h: 1580, ct: "ZG" },
+        { name: "Grosser Mythen",       e: 2695030, n: 1209497, h: 1898, ct: "SZ" },
+        { name: "Chli Mythen",          e: 2694703, n: 1210717, h: 1811, ct: "SZ" },
+        { name: "Hochstuckli",          e: 2693567, n: 1212640, h: 1566, ct: "SZ" },
+        { name: "Fronalpstock",         e: 2691252, n: 1202705, h: 1922, ct: "SZ" },
+        { name: "Chaiserstock",         e: 2698234, n: 1198281, h: 2515, ct: "SZ" },
+        { name: "Druesberg",            e: 2706090, n: 1206854, h: 2282, ct: "SZ" },
+        { name: "Ortstock",             e: 2714965, n: 1198249, h: 2717, ct: "SZ" }
     ];
 
     const ORBIT_SECONDS = 100;   // one full turn
@@ -139,17 +143,13 @@
     async function loadSummit(summit, tile) {
         const [lon, lat] = proj4("EPSG:2056", "EPSG:4326", [summit.e, summit.n]);
 
-        // Show the summit on the map and list its tiles as usual.
+        // Load the summit tile straight away; the full tile list for
+        // the map view is fetched afterwards so it does not delay the
+        // first points.
         map.setView([lat, lon], 15);
-        await findTilesFromMap();
-
-        let index = currentTiles.findIndex(t => t.id === tile.id);
-        if (index < 0) {
-            currentTiles.unshift(tile);
-            renderTiles();
-            index = 0;
-        }
-        selectTile(currentTiles[index], index);
+        currentTiles = [tile];
+        renderTiles();
+        selectTile(tile, 0);
 
         const pointcloud = await waitForPointCloud(30000);
         if (!pointcloud) {
@@ -169,6 +169,18 @@
             (year ? ` · ${year}` : "")
         );
         startOrbit(pointcloud, summit);
+
+        // Fill the tile list for the map view in the background and
+        // keep the loaded tile highlighted.
+        findTilesFromMap().then(() => {
+            if (currentPointCloud !== pointcloud) {
+                return;
+            }
+            const index = currentTiles.findIndex(t => t.id === tile.id);
+            if (index >= 0) {
+                selectTile(currentTiles[index], index);
+            }
+        }).catch(error => console.warn("Home: tile list", error));
     }
 
     async function nextSummit() {

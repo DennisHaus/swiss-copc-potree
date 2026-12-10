@@ -692,4 +692,3 @@ label > input[type="checkbox"] { flex: none; width: 14px; height: 14px; margin: 
 @media (max-width: 700px) {
     .home-lead { font-size: 14px; }
 }
-

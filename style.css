@@ -692,3 +692,8 @@ label > input[type="checkbox"] { flex: none; width: 14px; height: 14px; margin: 
 @media (max-width: 700px) {
     .home-lead { font-size: 14px; }
 }
+
+/* River network: labels inside the switchable rows */
+#riv-area-row > label:not(:has(> input[type="checkbox"])),
+#riv-name-row > label:not(:has(> input[type="checkbox"])) { display: block; margin-top: 10px; }
+#riv-name-row > label:has(> input[type="checkbox"]) { margin-top: 8px; }

@@ -13,6 +13,8 @@
     <title>Swiss LiDAR Viewer</title>
 
     <meta name="author" content="Dennis Häusler, ETH Zürich, Professur Voser">
+    <meta name="description" content="swisstopo LiDAR point clouds in the browser: SWISSIMAGE colour, terrain, contour lines, water analysis, river network, 3D print and CAD export in LV95.">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23000'/%3E%3Cpath d='M3 24l8-10 5 6 4-4 9 8z' fill='%23ff9a1f'/%3E%3C/svg%3E">
 
 
     <!-- =====================================================
@@ -727,7 +729,76 @@
 <button disabled="" id="hydro-geojson" type="button">GeoJSON</button>
 <button disabled="" id="hydro-png" type="button">Map PNG + PGW</button>
 <button disabled="" id="hydro-asc" type="button">Map ASCII grid</button>
-</div></div></details></div></details>
+</div></div></details><details class="subfold"><summary><span class="num">5.6</span><span class="ttl">River network (swisstopo)</span></summary><div class="sub-body"><div class="ctrl">
+<label for="riv-mode">Load</label>
+<select id="riv-mode">
+<option selected="" value="area">Everything in an area</option>
+<option value="name">One river by name</option>
+</select>
+<div id="riv-area-row">
+<label for="riv-area">Area</label>
+<select id="riv-area">
+<option selected="" value="tile">Selected tile</option>
+<option value="area">Drawn area (clipped at the polygon)</option>
+<option value="print">Print area</option>
+<option value="view">Map view (up to 30 × 30 km)</option>
+</select>
+<label for="riv-source">Data</label>
+<select id="riv-source">
+<option selected="" value="tlm">swissTLM3D Gewässernetz (detailed, about 1:10 000)</option>
+<option value="floz">BAFU stream order (Strahler, 1:25 000)</option>
+</select>
+</div>
+<div hidden="" id="riv-name-row">
+<label for="riv-name">River or stream</label>
+<input autocomplete="off" id="riv-name" placeholder="e.g. Linth, Kander, Sihl" type="text"/>
+<label><input checked="" id="riv-upstream" type="checkbox"/> With all tributaries upstream (river system)</label>
+</div>
+</div><div class="ctrl" id="riv-types-row">
+<span class="control-label">Include</span>
+<label><input checked="" id="riv-t-rivers" type="checkbox"/> Rivers and streams</label>
+<label><input checked="" id="riv-t-lakes" type="checkbox"/> Lake outlines</label>
+<label><input id="riv-t-axes" type="checkbox"/> Lake axes (flow line through lakes)</label>
+<label><input id="riv-t-dry" type="checkbox"/> Dry channels (Trockenrinnen)</label>
+<label><input id="riv-t-tunnels" type="checkbox"/> Pressure tunnels (Druckstollen)</label>
+</div><div class="ctrl">
+<button class="primary" id="riv-run" type="button">Load river network</button>
+<button disabled="" id="riv-clear" type="button">Remove</button>
+<button disabled="" id="riv-zoom" type="button">Zoom to network</button>
+<label><input checked="" id="riv-map" type="checkbox"/> Show on the map</label>
+<label><input checked="" id="riv-show" type="checkbox"/> Show in 3D (on the terrain)</label>
+<label for="riv-depth">In 3D</label>
+<select id="riv-depth">
+<option selected="" value="top">Always visible (also through forest and buildings)</option>
+<option value="terrain">Hidden by trees and buildings</option>
+</select>
+<label for="riv-colour">Colour in 3D</label>
+<input id="riv-colour" type="color" value="#3aa0ff"/>
+</div><div class="ctrl">
+<span class="control-label">Export</span>
+<button id="riv-3dm" type="button">Rhino (.3dm)</button>
+<button id="riv-dxf" type="button">DXF</button>
+<button id="riv-svg" type="button">SVG (plan)</button>
+<button id="riv-geojson" type="button">GeoJSON</button>
+<label for="riv-dxf-z">Lines</label>
+<select id="riv-dxf-z">
+<option selected="" value="3d">On the terrain (3D, heights from swissALTI3D)</option>
+<option value="flat">Flat (z = 0, for plans)</option>
+</select>
+<label for="riv-width">Line weight of the smallest streams (mm)</label>
+<input id="riv-width" min="0.01" step="0.01" type="number" value="0.18"/>
+<label for="riv-scale">SVG scale</label>
+<select id="riv-scale">
+<option value="5000">1:5000</option>
+<option value="10000">1:10 000</option>
+<option selected="" value="25000">1:25 000</option>
+<option value="50000">1:50 000</option>
+<option value="100000">1:100 000</option>
+</select>
+</div><div class="section-info" id="riv-info">
+                        Rivers, streams and lakes from swissTLM3D (swisstopo) or the BAFU stream order network, for an area or
+                        a whole river system by name. Layers are split by stream order, so larger rivers get wider lines.
+                    </div></div></details></div></details>
 
 <details class="fold"><summary><span class="num">6</span><span class="ttl">Parcels</span><span class="badge" id="parcels-count">0</span></summary><div class="fold-body"><div class="ctrl">
 <div class="search-row">
@@ -959,6 +1030,9 @@
 <button data-export="hydro-geojson" type="button">GeoJSON</button>
 <button data-export="hydro-png" type="button">Map PNG + PGW</button>
 <button data-export="hydro-asc" type="button">Map ASCII grid</button>
+<button data-export="riv-dxf" type="button">Rivers DXF</button>
+<button data-export="riv-3dm" type="button">Rivers Rhino</button>
+<button data-export="riv-geojson" type="button">Rivers GeoJSON</button>
 <button data-export="hydro-ponds-stl" type="button">Ponds STL</button>
 <button data-export="hydro-ponds-obj" type="button">Ponds OBJ</button>
 <button data-export="hydro-ponds-csv" type="button">Ponds CSV</button>
@@ -999,6 +1073,16 @@
             <li><strong>Export.</strong> Export reads every node of the COPC file directly, so the result has the full point density and is independent of the viewer's point budget. The section export keeps only the points inside the section box. Files are written as uncompressed LAS 1.4 (point format 7) with a CRS record for CH1903+ / LV95.</li>
         </ol>
 
+        <h3>Tools</h3>
+        <ul>
+            <li><strong>Topography.</strong> swissALTI3D terrain for a tile, a drawn area or a custom extent: GeoTIFF, ASCII grid, XYZ, meshes, contour lines with index contours (Rhino, DXF, SVG, GeoJSON).</li>
+            <li><strong>Vegetation.</strong> Tree detection from the point cloud, with crowns shown in 3D and exported.</li>
+            <li><strong>Water.</strong> Flow lines, ponds with volumes, rain scenarios, drop paths and catchments on the terrain. The river network (5.6) loads rivers, streams and lakes from swissTLM3D or the BAFU stream order network, for an area or a whole river system by name.</li>
+            <li><strong>3D print.</strong> Terrain, buildings (swissBUILDINGS3D) and moulds as closed STL meshes across several tiles.</li>
+            <li><strong>Parcels.</strong> Cadastral boundaries (geodienste.ch) as DXF, GeoJSON or CSV.</li>
+            <li><strong>Render image.</strong> The current view as a high-resolution PNG in several styles.</li>
+        </ul>
+
         <h3>Notes</h3>
         <ul>
             <li>The colour of a point is the SWISSIMAGE pixel it falls on. The pixel size is set with <em>SWISSIMAGE resolution</em> (up to the native 10 cm). Higher resolution means more tiles to download and more memory; it also applies to the export.</li>
@@ -1007,7 +1091,7 @@
 
         <h3>Data and software</h3>
         <ul>
-            <li>swissSURFACE3D and SWISSIMAGE: © swisstopo</li>
+            <li>swissSURFACE3D, SWISSIMAGE, swissALTI3D, swissBUILDINGS3D, swissTLM3D: © swisstopo. Stream order: © BAFU. Parcels: geodienste.ch.</li>
             <li>Viewer: Potree. Map: Leaflet. Projections: proj4js.</li>
         </ul>
 
@@ -1076,6 +1160,7 @@
 <script src="./area.js"></script>
 <script src="./topo.js"></script>
 <script src="./contours.js"></script>
+<script src="./rivers.js"></script>
 <script src="./render.js"></script>
 <script src="./nav.js"></script>
 <script src="./counter.js"></script>
